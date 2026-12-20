@@ -1,0 +1,218 @@
+import { spawn, spawnSync } from 'node:child_process'
+import { createWriteStream, mkdirSync } from 'node:fs'
+import { dirname, join, isAbsolute } from 'node:path'
+import { check } from './plan.mjs'
+
+const win = process.platform === 'win32'
+const env = process.env
+const gitBin = join(env.ProgramFiles || 'C:/Program Files', 'Git', 'bin')
+export const git = win ? join(gitBin, 'git.exe') : 'git'
+const bash = win ? join(gitBin, 'bash.exe') : 'bash'
+export const gutFailureTypes = 'engine,gut,push_error'
+export const bashPath = bash
+
+// `tools` carries the machine's Godot console (config "godot", or GODOT) and the project's GUT and
+// visual settings (project.mjs). Nothing here names a particular game.
+export function godotPath(tools = {}) {
+  const godot = tools.godot ?? env.GODOT
+  check(typeof godot === 'string' && isAbsolute(godot) && (!win || /\.exe$/i.test(godot)),
+    'Set "godot" in local/config.json or GODOT to an absolute Godot console executable path')
+  return godot
+}
+
+export function validation(action, arg, tools = {}) {
+  const godot = godotPath(tools)
+  if (action === 'gut') {
+    check(arg === undefined || /^test_[a-z0-9_]+$/.test(arg))
+    const hook = join(import.meta.dirname,'finish_audio.gd').replaceAll('\\','/')
+    const script = 'res://' + (tools.gutScript ?? 'addons/gut/gut_cmdln.gd')
+    // Pin GUT's error tracking on the command line so no .gutconfig.json can relax it: unexpected
+    // engine, GUT and push_error errors fail the test that raised them; asserted ones are handled.
+    return [godot, ['--headless','--path','.','-s',script,'-gdisable_colors','-gexit',
+      ...(arg ? ['-gselect='+arg] : []), '-gpost_run_script='+hook,
+      '-gfailure_error_types='+gutFailureTypes, ...(tools.gutDirs ?? []).map(dir => '-gdir='+dir)]]
+  }
+  if (action === 'visual') {
+    check(tools.visual, 'No visual check is configured for this project (projects.json "visual")')
+    check(arg === undefined || (/^[1-9]\d{0,2}$/.test(arg) && Number(arg)<=600))
+    return [bash, [tools.visual, arg || '120'], { GODOT: godot.replaceAll('\\','/') }]
+  }
+  check(action === 'import' && arg === undefined)
+  return [godot, ['--headless','--path','.','--import']]
+}
+
+// GUT prints a full log, with Godot's errors on stderr. Both streams are read as one log, as a
+// test wrapper redirecting 2>&1 would, keeping what decides the outcome: numbered script-load
+// error lines and everything from the run summary on. `detail.log` saves the raw combined log.
+const gutLoadError = /SCRIPT ERROR|Parse Error|Failed to load|Could not (?:load|find)|\[GUT ERROR\]|Invalid call|Invalid access/
+export function filterGut(streams, detail, limit = 8000) {
+  const errors = []
+  const summary = []
+  let number = 0, inSummary = false, size = 0
+  const log = detail.log ? (mkdirSync(dirname(detail.log), {recursive:true}), createWriteStream(detail.log)) : null
+  let logged = 0
+  const take = line => {
+    number++
+    if (gutLoadError.test(line) && errors.length < 30) errors.push(`${number}:${line}`)
+    if (line.includes('= Run Summary')) inSummary = true
+    if (inSummary && !/^\s*$|^=+$/.test(line)) {
+      size += line.length + 1
+      if (size > limit) detail.truncated = true
+      else summary.push(line)
+    }
+  }
+  let open = streams.length
+  let finished
+  const written = new Promise(resolve => { finished = resolve })
+  for (const stream of streams) {
+    let pending = ''
+    stream.setEncoding('utf8')
+    stream.on('data', chunk => {
+      if (log && logged < 4194304) { log.write(chunk); logged += chunk.length }
+      const lines = (pending + chunk).split(/\r?\n/)
+      pending = lines.pop()
+      if (pending.length > 65536) { take(pending); pending = '' }
+      lines.forEach(take)
+    })
+    stream.once('end', () => {
+      if (pending) take(pending)
+      if (--open) return
+      detail.stdout = [...errors, ...summary].join('\n') + '\n'
+      if (log) log.end(finished)
+      else finished()
+    })
+  }
+  // Resolves once both streams ended and the raw log is flushed.
+  return written
+}
+
+export function worker({provider, model, readOnly = false}) {
+  if (provider === 'claude') return [
+    win ? join(env.USERPROFILE,'.local','bin','claude.exe') : 'claude',
+    ['-p','--model',model,'--permission-mode','acceptEdits','--no-session-persistence',
+      '--strict-mcp-config','--disable-slash-commands','--setting-sources','project,local',
+      '--tools','Read,Glob,Grep,Edit,Write',
+      '--disallowed-tools','Bash','WebFetch','WebSearch','Agent','Task','NotebookEdit',
+      'Edit(tools/ai-orchestrator/**)','Write(tools/ai-orchestrator/**)']]
+  // codex exec (0.179) does not inherit the top-level -a: without its own approval_policy the thread
+  // asks a human, and exec rejects every such request, so even reading AGENTS.md fails. "never"
+  // runs commands inside the sandbox and refuses escalation; auto_review would let a model approve it.
+  // --ignore-user-config also drops [windows] sandbox, and without a Windows sandbox every command
+  // is "blocked by policy" under approval "never". Name the elevated sandbox Codex already set up.
+  const args = ['-a','never','exec','-c','approval_policy="never"',
+    ...(win ? ['-c','windows.sandbox="elevated"'] : []),'--ephemeral','--ignore-user-config','--no-subagents',
+    '--sandbox',readOnly ? 'read-only' : 'workspace-write','--color','never','--model',model,'-']
+  return win ? [process.execPath,[join(env.APPDATA,'npm','node_modules','@openai','codex','bin','codex.js'),...args]]
+    : ['codex',args]
+}
+
+const godotError = /SCRIPT ERROR|Parse Error|[\r\n\u2028\u2029]ERROR:|Failed to load/i
+const godotOverlap = 'Failed to load'.length - 1
+
+// A fresh checkout can load project settings resources (a custom cursor, theme or font) before
+// the import cache exists. In any Godot project these are the only diagnostics that qualify for
+// one more import, and that second import must be strictly clean.
+const resPath = "res:\\/\\/[\\w ./-]+"
+const importedCache = /^ERROR: (?:Unable to open file: |Cannot open file '|Failed loading resource: )res:\/\/\.godot\/imported\/[\w.-]+-[a-f0-9]{32}\.[a-z0-9]+'?\.$/
+const coldErrors = [
+  importedCache,
+  new RegExp(`^ERROR: Failed loading resource: ${resPath}\\.$`),
+  new RegExp(`^ERROR: ${resPath}:\\d+ - Parse Error: \\[ext_resource\\] referenced non-existent resource at: ${resPath}\\.$`),
+  new RegExp(`^ERROR: Error loading custom project theme '${resPath}'$`)
+]
+
+function classifyImport(stream) {
+  const state = {onlyUI:true,missingCache:false}
+  let pending = ''
+  function inspect(line) {
+    if (!godotError.test('\n'+line)) return
+    if (!coldErrors.some(rule=>rule.test(line))) state.onlyUI = false
+    if (importedCache.test(line) && !line.includes('Failed loading resource')) state.missingCache = true
+  }
+  stream.on('data',chunk=>{
+    const lines = (pending+chunk).split(/[\r\n\u2028\u2029]/)
+    pending = lines.pop()
+    if (pending.length > 8192) { state.onlyUI = false; pending = '' }
+    for (const line of lines) inspect(line)
+  })
+  stream.once('end',()=>inspect(pending))
+  return state
+}
+
+export function scanGodotOutput(stream) {
+  const scan = {ended:false, failed:false, marker:null}
+  // Seed the overlap with a line break so ERROR: at the start of the stream matches.
+  let overlap = '\n'
+  stream.setEncoding('utf8')
+  stream.on('data', chunk => {
+    const text = overlap + chunk
+    scan.marker ??= godotError.exec(text)?.[0].trim() ?? null
+    overlap = text.slice(-godotOverlap)
+  })
+  stream.once('end', () => { scan.ended = true })
+  stream.on('error', () => { scan.failed = true })
+  return scan
+}
+
+// `detail` optionally requests bounded capture or a complete scan of both Godot import streams.
+export function run(cwd, [exe,args,extra], seconds, input, detail = {}) {
+  // Forward only environment needed for native login, OS and tool discovery.
+  const childEnv = { ...extra }
+  for (const key of ['PATH','PATHEXT','SystemRoot','COMSPEC','TEMP','TMP','HOME','USERPROFILE',
+    'APPDATA','LOCALAPPDATA','ProgramFiles','ProgramFiles(x86)','ProgramData','USERNAME','LANG','XDG_RUNTIME_DIR']) {
+    if (env[key]) childEnv[key] = env[key]
+  }
+  return new Promise(resolve => {
+    const capture = detail.capture
+    const pipeOutput = capture || detail.scanGodotImport || detail.gut
+    const child = spawn(exe,args,{ cwd, env:childEnv, shell:false, windowsHide:true,
+      detached:!win, stdio:['pipe',pipeOutput ? 'pipe' : input ? 'ignore' : 'inherit',pipeOutput || input ? 'pipe' : 'inherit'] })
+    const scans = detail.scanGodotImport ? {
+      stdout:scanGodotOutput(child.stdout), stderr:scanGodotOutput(child.stderr)
+    } : null
+    const kinds = scans && [classifyImport(child.stdout),classifyImport(child.stderr)]
+    detail.stdout = ''
+    if (detail.gut) filterGut([child.stdout, child.stderr], detail)
+    else if (capture) {
+      if (!scans) child.stdout.setEncoding('utf8')
+      child.stdout.on('data', chunk => {
+        const output = detail.stdout + chunk
+        if (output.length > capture) detail.truncated = true
+        detail.stdout = output.slice(-capture)
+      })
+    }
+    detail.stderr = ''
+    if (!detail.gut) child.stderr?.on('data',d=>{ detail.stderr = (detail.stderr + d).slice(-4000) })
+    let expired = false
+    const timer = setTimeout(() => {
+      expired = true
+      if (win && child.pid && env.SystemRoot) {
+        const killed = spawnSync(join(env.SystemRoot,'System32','taskkill.exe'),['/PID',String(child.pid),'/T','/F'],
+          {windowsHide:true,timeout:5000,stdio:'ignore'})
+        if (killed.status !== 0) detail.terminationUncertain = true
+      } else if (!win && child.pid) {
+        try { process.kill(-child.pid,'SIGKILL') } catch {}
+      }
+      if (child.pid) child.kill('SIGKILL')
+      child.stdout?.destroy()
+      child.stderr?.destroy()
+    }, seconds*1000)
+    child.stdin.on('error',()=>{})
+    child.stdin.end(input)
+    child.once('error',e=>{ clearTimeout(timer); detail.errorCode = String(e.code ?? ''); resolve('launch-error') })
+    child.once('close',(code,signal)=>{
+      clearTimeout(timer)
+      detail.exitCode = code
+      detail.signal = signal
+      if (scans) {
+        detail.coldUI = kinds.every(k=>k.onlyUI) && kinds.some(k=>k.missingCache)
+        detail.godotImportScan = {
+          complete:!expired && Object.values(scans).every(scan => scan.ended && !scan.failed),
+          errors:Object.entries(scans).filter(([, scan]) => scan.marker)
+            .map(([stream, scan]) => ({stream, marker:scan.marker}))
+        }
+      }
+      resolve(expired ? 'timeout' : code === 0 ? 'success' : 'failed')
+    })
+  })
+}

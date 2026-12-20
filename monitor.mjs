@@ -1,0 +1,163 @@
+﻿import { existsSync, readFileSync, statSync } from 'node:fs'
+import { toolsFor } from './project.mjs'
+import { join } from 'node:path'
+import { check, plan, recentAttempts, billingEnv, workerConfig, managerModels } from './plan.mjs'
+import { bashPath, godotPath, worker } from './process.mjs'
+import { usesLfs } from './worktree.mjs'
+import { gitCommand, gitStatus, verifyAiSettings } from './worktree.mjs'
+
+const providers = ['claude','codex']
+const tiers = ['economic','standard','powerful']
+
+export function quota(local, env) {
+  const config = JSON.parse(readFileSync(join(local,'config.json'),'utf8').replace(/^\uFEFF/,''))
+  const attempts = recentAttempts(join(local,'history.jsonl'))
+  const effective = workerConfig(config,local)
+  const rows = providers.map(provider=>{
+    const account = config[provider]
+    const remaining = account.remainingPercent
+    check(remaining === null || (Number.isFinite(remaining) && remaining >= 0 && remaining <= 100),
+      'Invalid manual quota snapshot')
+    const blockers = []
+    if (effective[provider] !== account) blockers.push('worker-paused')
+    if (account.subscriptionVerified !== true) blockers.push('subscription-unverified')
+    if (account.paidOverageEnabled !== false) blockers.push('overage-not-disabled')
+    if (billingEnv[provider].some(key=>env[key])) blockers.push('environment-override')
+    if (remaining === 0) blockers.push('paused')
+    const enabled = tiers.filter(t=>account[t] != null)
+    if (!enabled.length) blockers.push('no-worker-tier')
+    const used = attempts.filter(row=>row.provider === provider)
+    return {provider,manualRemainingPercent:remaining, blockers, configuredTiers:enabled,
+      workerAttempts:used.filter(row=>row.action === 'task').length,
+      planners:used.filter(row=>row.action === 'planner').length,
+      managers:used.filter(row=>row.action === 'manager').length,
+      estimatedUnits:used.reduce((sum,row)=>sum+row.estimatedUnits,0)}
+  })
+  const routes = {}
+  for (const tier of tiers) {
+    try { routes[tier] = plan('Check availability',effective,attempts,tier,env).provider }
+    catch (error) {
+      if (!error.message.startsWith('No eligible model')) throw Error('Invalid worker configuration')
+      routes[tier] = null
+    }
+  }
+  const manager = {configured:[config.codex?.manager?.primary,config.codex?.manager?.fallback].filter(m=>m != null),
+    eligible:managerModels(config,env)}
+  return {action:'quota',dryRun:true,window:40,attempts:attempts.length,providers:rows,routes,manager,
+    note:'Manual snapshots only. Null means unknown. Units estimate CLI workload, excluding interactive Codex manager usage.'}
+}
+
+export function health(project, local, env, {gitRun=gitCommand, isFile=path=>statSync(path).isFile()}={}) {
+  const root = project.root
+  const issues = []
+  const probe = (name,test,hint)=>{
+    try { if (test()) return true } catch {}
+    issues.push({name,hint})
+    return false
+  }
+  probe('lock',()=>!existsSync(join(local,'lock')),'Check for active jobs before inspecting the lock.')
+  let changes
+  if (probe('git',()=>{ changes = gitStatus(gitRun,root); return true },'Check Git and repository access.'))
+    probe('checkout',()=>!changes.length,'Inspect Git status. New queues require a clean checkout.')
+  if (usesLfs(root)) probe('lfs',()=>gitRun(root,['lfs','version']).includes('git-lfs'),'Check Git LFS installation.')
+  probe('settings',()=>{ verifyAiSettings(root); return true },'Review project CLI or MCP overrides.')
+  probe('project',()=>isFile(join(root,'project.godot')),'The project root must contain project.godot.')
+  let tools
+  probe('godot',()=>{
+    tools = toolsFor(JSON.parse(readFileSync(join(local,'config.json'),'utf8').replace(/^\uFEFF/,'')),project,env)
+    return isFile(godotPath(tools))
+  },'Set "godot" in local/config.json or GODOT to the Godot console executable.')
+  probe('gut',()=>isFile(join(root,...project.gutScript.split('/'))),'Install GUT in the project or set gutScript in projects.json.')
+  if (project.visual) {
+    probe('bash',()=>isFile(bashPath),'Install Git for Windows; the visual check runs through Git Bash.')
+    probe('visual',()=>isFile(join(root,...project.visual.split('/'))),'Check the visual script set in projects.json.')
+  }
+  for (const provider of providers) probe(provider,()=>{
+    const [exe,args] = worker({provider})
+    return isFile(exe) && (exe !== process.execPath || isFile(args[0]))
+  },'Check the '+provider+' installation used by the runner.')
+  let routes
+  probe('scheduling',()=>{
+    routes = quota(local,env).routes
+    return Object.values(routes).some(Boolean)
+  },'Check local configuration, history and quota blockers.')
+  return {action:'health',dryRun:true,project:project.name,root,result:issues.length?'attention':'success',issues,routes,
+    note:'Offline checks only. Sign-in, available assets and live limits are unverified.'}
+}
+
+const hints = {
+  approval:'Review the exact task scope and obtain explicit approval.',
+  budget:'Review remaining tasks and attempt history. Do not raise limits automatically.',
+  scheduling:'Inspect health and quota reports for unavailable tiers or subscription restrictions.',
+  interrupted:'Check for surviving processes and partial changes before any further action.',
+  blocked:'Inspect the preserved worktree and scope. Do not resume this queue.',
+  retry:'Review the worker failure and remaining budget before considering a retry.',
+  complete:'Review the branch diff and validation evidence before integration.',
+  pending:'Review the saved plan and prerequisites before execution.'
+}
+
+const workerHints = {
+  quota:'Check the manual quota snapshot and wait for reset.',
+  auth:'Verify subscription sign-in and overage settings.',
+  model:'Check verified model IDs for the selected tier.',
+  launch:'Inspect the worker installation with health.',
+  timeout:'Check for surviving processes and review task size.',
+  'context-limit':'Review the input size and narrow the task.',
+  'worker-failed':'Inspect the sanitized worker error in the queue preview.'
+}
+
+// present: {worktree, branch} as found on disk now; worktree is null when the queue never made one.
+export function diagnose(report, present) {
+  const result = diagnoseQueue(report)
+  if (!present) return result
+  const output = {...result, preserved:present}
+  if (present.worktree !== false) return output
+  const gone = present.branch
+    ? 'The worktree was removed. Inspect the branch with git instead.'
+    : 'The worktree and branch were removed. Only the queue record and logs remain.'
+  output.next = ({
+    blocked: gone + ' Do not resume this queue.',
+    interrupted: gone + ' Do not resume this queue.',
+    complete: present.branch ? 'Review the branch diff and validation evidence before integration.'
+      : gone + ' Check whether its commits reached the main branch before relying on this result.'
+  })[result.state] ?? gone
+  if (output.inspect) output.inspect = output.inspect
+    .replace(' in the preserved worktree', ` in the queue record and local/logs/${report.id}`)
+    .replace(' and the preserved diff', present.branch ? ' and the branch diff' : '')
+  return output
+}
+
+function diagnoseQueue(report) {
+  const task = report.tasks.find(t=>t.id === report.stop?.task) ?? report.tasks.find(t=>t.status !== 'done')
+  const state = report.stop?.kind ?? (task ? 'pending' : 'complete')
+  check(Object.hasOwn(hints,state),'Unknown queue state')
+  const output = {action:'diagnose',dryRun:true,id:report.id,branch:report.branch,state,
+    task:task?.id,attempts:report.attempts,maxAttempts:report.maxAttempts,next:hints[state]}
+  const failed = task?.tests?.find(test=>test.result !== 'success')
+  const imp = task?.import
+  if (task?.review?.passed === false) return {...output,stage:'review',reason:'review-findings',
+    inspect:'Inspect review findings by file and line in the queue preview.'}
+  if (failed) return {...output,stage:'gut',selector:failed.selector,exitCode:failed.exitCode,
+    count:failed.count,passing:failed.passing,reason:failed.result,
+    inspect:'Review the targeted GUT summary and script errors in the preserved worktree.'}
+  if (imp && (imp.result !== 'success' || imp.exitCode !== 0 || !imp.scanComplete || imp.errors?.length))
+    return {...output,stage:'import',exitCode:imp.exitCode,
+      reason:imp.result !== 'success' || imp.exitCode !== 0 ? 'process-failed' :
+        imp.errors?.length ? 'error-markers' : 'missing-or-incomplete-scan',
+      inspect:'Check Godot import diagnostics. Exit code alone does not establish success.'}
+  if (state === 'scheduling' || state === 'budget') return output
+  if (Object.hasOwn(workerHints,task?.worker?.reason)) return {...output,stage:'worker',
+    reason:task.worker.reason,exitCode:task.worker.exitCode,inspect:workerHints[task.worker.reason]}
+  if (state === 'blocked') {
+    const msg = report.stop.message ?? ''
+    if (/^Manager rejected/.test(msg)) return {...output,stage:'manager',reason:'review-rejected',
+      decision:task?.managerReview?.reason,inspect:'Read the manager reason and the preserved diff before deciding on a new goal.'}
+    if (/^Manager /.test(msg)) return {...output,stage:'manager',reason:'manager-failed',
+      inspect:'Check the manager model, quota snapshot and Codex sign-in.'}
+    if (/^Worker /.test(msg)) return {...output,stage:'worker',reason:'incomplete-or-unverified',
+      ...(task?.worker?.responseSample ? {responseSample:task.worker.responseSample} : {})}
+    if (/^(Unexpected Git change|Changed-file limit|Validation changed)/.test(msg))
+      return {...output,stage:'scope',reason:'unexpected-changes'}
+  }
+  return output
+}

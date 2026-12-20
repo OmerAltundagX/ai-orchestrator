@@ -1,0 +1,116 @@
+import { existsSync, lstatSync, mkdirSync, readFileSync, appendFileSync, rmdirSync } from 'node:fs'
+import { join } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { parseArgs } from 'node:util'
+import { check, selection } from './plan.mjs'
+import { run, validation } from './process.mjs'
+import { goalCommand } from './goal.mjs'
+import { gitCommand } from './worktree.mjs'
+import { health, quota, diagnose } from './monitor.mjs'
+import { history } from './history.mjs'
+import { describeProjects, directProject, loadProjects, selectProject, toolsFor } from './project.mjs'
+
+const home = join(import.meta.dirname, 'local')
+
+export async function main(argv, cwd, execute = run, env = process.env, adapters = {}) {
+  const {values, positionals} = parseArgs({args:argv, allowPositionals:true, options:{
+    execute:{type:'boolean'}, approve:{type:'boolean'}, tier:{type:'string'},
+    prepare:{type:'boolean'}, 'approve-task':{type:'string'}, 'max-tasks':{type:'string'},
+    'max-attempts':{type:'string'}, 'max-manager-calls':{type:'string'}, project:{type:'string'}
+  }})
+  const [action,arg] = positionals
+  // A registered project (local/projects.json) or, for tests, a working directory used directly.
+  const local = cwd === undefined ? home : join(cwd, 'tools', 'ai-orchestrator', 'local')
+  const registry = cwd === undefined ? loadProjects(home) : null
+  if (action === 'projects') {
+    check(!Object.keys(values).length && positionals.length === 1)
+    return {action, dryRun:true, default:registry?.default ?? 'default',
+      projects:describeProjects(registry ?? {default:'default', projects:[directProject(cwd)]})}
+  }
+  const findProject = name => registry ? selectProject(registry, name) : directProject(cwd)
+  const project = findProject(values.project)
+  const {project:_selected, ...options} = values
+  if (['health','quota','diagnose','history','workers'].includes(action)) {
+    check(!Object.keys(options).length && positionals.length === (action === 'diagnose' ? 2 : 1) &&
+      (values.project === undefined || ['health','diagnose'].includes(action)))
+    if (action === 'health') return health(project, local, env, adapters)
+    if (action === 'quota') return quota(local, env)
+    if (action === 'history') return history(project,local,findProject)
+    if (action === 'workers') {
+      const {providers,routes} = quota(local,env)
+      const {tasks,runs,performance,skipped} = await history(project,local,findProject)
+      return {action,dryRun:true,providers,routes,performance,skipped,
+        note:'Routes are previews. Attempts are recorded before launch. Worker exit, structured reply and final task status are separate. Subscription usage is not measured.',
+        outstanding:tasks.filter(t=>t.status !== 'done'),recent:runs.slice(0,10)}
+    }
+    const report = await goalCommand({action:'resume', arg, values:options, project, findProject, local, execute, env})
+    // Operators may clean up worktrees and branches; report what is still there.
+    const gitRun = adapters.gitRun ?? gitCommand
+    const root = (report.project ? findProject(report.project) : project).root
+    let branch = false
+    try { gitRun(root, ['rev-parse', '--verify', '--quiet', `refs/heads/${report.branch}`]); branch = true } catch {}
+    return diagnose(report, {worktree: report.worktree ? existsSync(report.worktree) : null, branch})
+  }
+  const goal = ['goal','submit','resume','manage'].includes(action)
+  const control = ['pause-worker','enable-worker'].includes(action)
+  if (control) check(['claude','codex'].includes(arg) && Object.keys(values).every(k=>k==='execute'))
+  check(positionals.length <= 2 && (goal || control || ['task','gut','visual','import'].includes(action)))
+  const aiPreview = action === 'task'
+  check(goal || (!values.prepare && values['approve-task'] === undefined &&
+    values['max-tasks'] === undefined && values['max-attempts'] === undefined &&
+    values['max-manager-calls'] === undefined))
+  check(aiPreview || values.tier === undefined)
+  const lock = join(local, 'lock')
+  const log = join(local, 'history.jsonl')
+  const mutates = values.execute || values.prepare
+  if (aiPreview) check(!values.execute, 'Task execution uses a scoped goal. Use goal --prepare or goal --execute.')
+  if (action === 'visual' && values.execute) check(values.approve, 'Visual validation requires --approve')
+  if (mutates) {
+    mkdirSync(local,{recursive:true})
+    check(lstatSync(local).isDirectory(), 'Local state must be in a regular directory')
+    try { mkdirSync(lock) } catch { throw Error('Cannot acquire repository lock') }
+  }
+  try {
+    if (control) {
+      const path = join(local,'paused-'+arg)
+      const paused = action === 'pause-worker'
+      const current = lstatSync(path,{throwIfNoEntry:false})
+      check(!current || current.isDirectory(),'Unexpected pause marker')
+      if (values.execute && Boolean(current) !== paused) {
+        if (paused) mkdirSync(path)
+        else rmdirSync(path)
+      }
+      return {action,provider:arg,dryRun:!values.execute,previouslyPaused:Boolean(current),requestedPause:paused}
+    }
+    if (goal) return await goalCommand({action, arg, values:options, project, findProject, local, execute, env, ...adapters})
+    if (aiPreview) {
+      const config = JSON.parse(readFileSync(join(local,'config.json'),'utf8').replace(/^\uFEFF/,''))
+      return {dryRun:true, action, ...selection(arg, {config, log, env}, values.tier)}
+    }
+    const risk = action === 'visual' ? 'high' : 'low'
+    const config = JSON.parse(readFileSync(join(local,'config.json'),'utf8').replace(/^\uFEFF/,''))
+    const command = validation(action,arg,toolsFor(config,project,env))
+    if (!values.execute) return {dryRun:true, action, project:project.name, risk, args:command[1]}
+    const start = Date.now()
+    const detail = action === 'gut' ? {gut:true} : {}
+    const result = await execute(project.root,command,900,undefined,detail)
+    const record = {id:randomUUID(), date:new Date(start).toISOString(), action, project:project.name, risk,
+      durationMs:Date.now()-start, result}
+    appendFileSync(log,JSON.stringify(record)+'\n')
+    return action === 'gut' ? {...record, output:detail.stdout} : record
+  } finally {
+    if (mutates) rmdirSync(lock)
+  }
+}
+
+if (import.meta.main) {
+  try {
+    check(process.versions.node.startsWith('24.'),'Use Node.js 24')
+    const report = await main(process.argv.slice(2))
+    console.log(JSON.stringify(report,null,2))
+    if (report.result && !['success','preview','prepared'].includes(report.result)) process.exitCode = 1
+  } catch (error) {
+    console.error(error.constructor === Error && !error.code ? error.message : 'Invalid input, configuration, history or filesystem access')
+    process.exitCode = 1
+  }
+}

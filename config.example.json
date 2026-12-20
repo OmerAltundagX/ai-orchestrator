@@ -1,0 +1,30 @@
+{
+  "timeoutSeconds": 900,
+  "godot": null,
+  "claude": {
+    "subscriptionVerified": false,
+    "paidOverageEnabled": true,
+    "available": [],
+    "economic": null,
+    "standard": null,
+    "powerful": null,
+    "remainingPercent": null
+  },
+  "codex": {
+    "goalPlanner": {
+      "economic": null,
+      "powerful": null
+    },
+    "manager": {
+      "primary": null,
+      "fallback": null
+    },
+    "subscriptionVerified": false,
+    "paidOverageEnabled": true,
+    "available": [],
+    "economic": null,
+    "standard": null,
+    "powerful": null,
+    "remainingPercent": null
+  }
+}

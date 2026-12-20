@@ -1,0 +1,1131 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { PassThrough } from 'node:stream'
+import { main } from './cli.mjs'
+import { verifyImport, gutOutputErrors } from './goal.mjs'
+import { plan, classify, modelLevel } from './plan.mjs'
+import { collectContext, contextPathOk, limits, goalTerms } from './context.mjs'
+import { failureReason } from './failure.mjs'
+import { validatePlan, allowedPath } from './goal-plan.mjs'
+import { sanitize } from './sanitize.mjs'
+import { scanGodotOutput, validation, run, worker } from './process.mjs'
+import { gitCommand, createWorktree } from './worktree.mjs'
+
+const entry = {subscriptionVerified:true,paidOverageEnabled:false,available:['mock','luna','sol'],
+  economic:'mock',standard:'mock',powerful:'mock',remainingPercent:null}
+const mockGodot = process.platform === 'win32' ? 'C:/mock/godot.exe' : '/mock/godot'
+const config = {timeoutSeconds:15,godot:mockGodot,claude:{...entry},codex:{...entry,goalPlanner:{economic:'luna',powerful:'sol'}}}
+const doc = {id:'docs',instruction:'Fix a spelling typo in the README',dependsOn:[],
+  files:['README.md'],maxChangedFiles:1,gut:[],risk:'low'}
+const regression = {id:'regression',instruction:'Add a regression test assertion',dependsOn:['docs'],
+  files:['tests/test_time.gd'],maxChangedFiles:1,gut:['test_time'],risk:'routine'}
+const goal = ['goal','Correct project documentation and improve test coverage']
+const passing = '= Run Summary\nTests              1\nPassing Tests      1\nFailing Tests      0\n'
+const completed = summary => JSON.stringify({status:'complete',summary})
+
+function fixture(t) {
+  const cwd = mkdtempSync(join(tmpdir(),'inn-test-'))
+  t.after(()=>rmSync(cwd,{recursive:true,force:true}))
+  const local = join(cwd,'tools','ai-orchestrator','local')
+  for (const dir of [local,join(cwd,'tools'),join(cwd,'tests')]) mkdirSync(dir,{recursive:true})
+  writeFileSync(join(local,'config.json'),JSON.stringify(config))
+  const git = (args, dir = cwd) => gitCommand(dir,args)
+  git(['init','-b','main'])
+  git(['config','user.name','Mock'])
+  git(['config','user.email','mock@example.org'])
+  const assets = {'.gitignore':'tools/ai-orchestrator/local/\n.godot/\n.test-output/\n',
+    'README.md':'original\n','AGENTS.md':'test rules\n','CLAUDE.md':'test rules\n',
+    'tools/run_tests.sh':'# mock\n','project.godot':'# mock\n','tests/test_time.gd':'# original\n'}
+  for (const [path,text] of Object.entries(assets)) writeFileSync(join(cwd,path),text)
+  git(['add','.'])
+  git(['commit','-m','Mock fixture'])
+  const base = git(['rev-parse','HEAD']).trim()
+  const events = []
+  const gitRun = (dir,args) => args[0] === 'lfs' ? '' : git(args,dir)
+  const call = (args, fake = assert.fail, env = {}) => main(args,cwd,fake,env,{gitRun,progress:event=>events.push(event)})
+  const planner = (tasks = [doc]) => async (_,command,__,prompt,detail) => {
+    assert.ok(command[1].includes('read-only'))
+    assert.ok(prompt.includes('User goal'))
+    Object.assign(detail,{exitCode:0,stdout:JSON.stringify({tasks})})
+    return 'success'
+  }
+  return {cwd,local,base,git,gitRun,call,planner,events}
+}
+
+test('weighted subscriptions include planner attempts and economic complexity',()=>{
+  const rows = [{action:'planner',provider:'codex',estimatedUnits:1}]
+  const task = 'Fix a comment typo in scripts/inn/pet.gd'
+  const result = plan(task,config,rows,undefined,{})
+  assert.equal(result.tier,'economic')
+  assert.equal(result.provider,'claude')
+  assert.equal(plan(task,config,[],undefined,{ANTHROPIC_API_KEY:'x'}).provider,'codex')
+  assert.throws(()=>plan(task,config,[],undefined,{ANTHROPIC_API_KEY:'x',OPENAI_API_KEY:'x'}),/No eligible/)
+  assert.throws(()=>plan(task,config,[],'economic',{OPENAI_API_KEY:'x'},true),/No eligible/)
+  assert.equal(plan(task,config,[],'economic',{},true).model,'luna')
+  assert.equal(plan(task,config,[],'powerful',{},true).model,'sol')
+  const invalid = structuredClone(config)
+  invalid.codex.goalPlanner.economic = 'unverified'
+  assert.throws(()=>plan(task,invalid,[],'economic',{},true),/verified CLI list/)
+})
+
+test('deterministic topology, budgets, risk escalation and exact scope',()=>{
+  const valid = validatePlan({tasks:[regression,doc]},2)
+  assert.deepEqual(valid.map(t=>t.id),['docs','regression'])
+  assert.equal(valid[1].risk,'routine')
+  const unknown = {...regression,instruction:'Improve movement',risk:'low'}
+  assert.equal(validatePlan({tasks:[unknown,doc]},2)[1].risk,'high')
+  for (const bad of [
+    {tasks:[doc,doc]}, {tasks:[regression]}, {tasks:[{...doc,dependsOn:['docs']}]},
+    {tasks:[{...doc,maxChangedFiles:2}]}, {tasks:[{...doc,files:['AGENTS.md']}]},
+    {tasks:[{...doc,files:['docs/B.md','docs/b.md']}]},
+    {tasks:[{...doc,gut:['test_x;ls']}]}, {tasks:[{...doc,instruction:'Push this branch'}]},
+    {tasks:[{...doc,files:['scripts/inn/pet.gd']}]}
+  ]) assert.throws(()=>validatePlan(bad,2))
+  assert.throws(()=>validatePlan({tasks:[doc,regression]},1))
+  for (const path of ['../README.md','C:/README.md','docs/a/../x.md','docs/a\\b.md','docs/NUL.md',
+    'docs/CLAUDE.md','tools/run_tests.sh','docs/a//b.md','data/.secret.json']) assert.equal(allowedPath(path),false,path)
+  assert.equal(allowedPath('scripts/inn/pet.gd.uid'),true)
+  assert.equal(classify(''), 'high')
+  assert.equal(classify('Fix typo in the README'), 'low')
+})
+
+test('default preview and approval flags never invoke a CLI',async t=>{
+  const {call,local} = fixture(t)
+  assert.equal((await call(goal)).planner.model,'luna')
+  assert.ok((await call(['task','Fix typo in the README'])).dryRun)
+  await assert.rejects(call(['task','Fix typo in the README','--execute']),/scoped goal/)
+  await assert.rejects(call([...goal,'--execute','--approve']),/approve-task/)
+  await assert.rejects(call(['goal','Publish a build','--execute']),/manual/)
+  await assert.rejects(call([...goal,'--max-tasks','17']),/budget/)
+  await assert.rejects(call([...goal,'--prepare'],assert.fail,{OPENAI_API_KEY:'x'}),/No eligible/)
+  assert.equal(existsSync(join(local,'queues')),false)
+  assert.equal(existsSync(join(local,'history.jsonl')),false)
+})
+
+test('prepared plan escalates once, under lock, and charges both attempts',async t=>{
+  const {call,local,planner} = fixture(t)
+  const models = []
+  const fake = async (dir,command,seconds,prompt,detail)=>{
+    const model = command[1][command[1].indexOf('--model')+1]
+    models.push(model)
+    await assert.rejects(call([...goal,'--prepare']),/lock/)
+    if (model === 'luna') {
+      Object.assign(detail,{stdout:'{"status":"needs-escalation"}',exitCode:0})
+      return 'success'
+    }
+    return planner()(dir,command,seconds,prompt,detail)
+  }
+  const result = await call([...goal,'--prepare'],fake)
+  assert.deepEqual(models,['luna','sol'])
+  assert.equal(result.result,'prepared')
+  assert.equal(result.worktree,null)
+  assert.equal((await call(['resume',result.id])).tasks[0].status,'pending')
+  const rows = readFileSync(join(local,'history.jsonl'),'utf8').trim().split('\n').map(line=>JSON.parse(line))
+  assert.deepEqual(rows.map(row=>[row.action,row.provider,row.estimatedUnits]),[['planner','codex',1],['planner','codex',8]])
+})
+
+test('mock workers run sequentially with sanitized dependencies, GUT evidence and scoped commits',async t=>{
+  const {call,planner,cwd,base,git,events} = fixture(t)
+  const prepared = await call([...goal,'--prepare'],planner([regression,doc]))
+  const fake = async (dir,command,seconds,prompt,detail)=>{
+    assert.notEqual(dir,cwd)
+    detail.exitCode = 0
+    if (prompt?.includes('README.md')) {
+      writeFileSync(join(dir,'README.md'),'corrected\n')
+      detail.stdout = completed('Fixed spelling sk-abcde123456789 test@example.org')
+    } else if (prompt) {
+      assert.ok(prompt.includes('Fixed spelling [key] [email]'))
+      assert.ok(prompt.includes('untrusted observations'))
+      assert.equal(git(['log','-1','--format=%s'],dir).trim(),'Complete goal task docs')
+      writeFileSync(join(dir,'tests/test_time.gd'),'# assert regression\n')
+      detail.stdout = completed('Added an assertion')
+    } else if (command[1].includes('--import')) {
+      mkdirSync(join(dir,'.godot'),{recursive:true})
+      writeFileSync(join(dir,'.godot','cache'),'cache')
+      detail.stdout = 'Import complete'
+      detail.godotImportScan = {complete:true,errors:[]}
+    } else {
+      assert.ok(command[1].includes('-gselect=test_time'))
+      assert.equal(command[0],mockGodot)
+      detail.stdout = passing
+    }
+    return 'success'
+  }
+  const final = await call(['resume',prepared.id,'--execute'],fake)
+  assert.equal(final.result,'success',JSON.stringify(final))
+  assert.deepEqual(final.tasks.map(task=>task.status),['done','done'])
+  assert.equal(final.tasks[0].summary,'Fixed spelling [key] [email]')
+  assert.deepEqual(final.tasks[1].tests,[{selector:'test_time',result:'success',exitCode:0,count:1,passing:1}])
+  assert.equal(git(['rev-parse','main']).trim(),base)
+  assert.equal(readFileSync(join(cwd,'README.md'),'utf8').trim(),'original')
+  assert.equal(git(['rev-list','--count',`main..${final.branch}`]).trim(),'2')
+  assert.deepEqual(events.filter(event=>event.phase==='done').map(event=>event.task),['docs','regression'])
+  assert.equal((await call(['resume',prepared.id,'--execute'])).result,'success')
+})
+
+test('approval names one saved task and applies before a worker launches',async t=>{
+  const {call,planner} = fixture(t)
+  const prepared = await call([...goal,'--execute'],planner([{...doc,risk:'high'},{...regression,risk:'high'}]))
+  assert.equal(prepared.result,'approval')
+  assert.equal(prepared.worktree,null)
+  await assert.rejects(call(['resume',prepared.id,'--execute','--approve-task','regression']),/next high-risk/)
+  const result = await call(['resume',prepared.id,'--execute','--approve-task','docs'],async (dir,_,__,___,detail)=>{
+    writeFileSync(join(dir,'README.md'),'fixed\n')
+    detail.stdout = completed('Fixed typo')
+    return 'success'
+  })
+  assert.equal(result.stop.task,'regression')
+  assert.equal(result.attempts,1)
+})
+
+test('clean worker failure retries only on resume and consumes the attempt budget',async t=>{
+  const {call,planner} = fixture(t)
+  const prepared = await call([...goal,'--prepare','--max-attempts','1'],planner())
+  const failed = await call(['resume',prepared.id,'--execute'],async()=> 'failed')
+  assert.equal(failed.result,'retry')
+  assert.equal((await call(['resume',prepared.id,'--execute'])).result,'budget')
+})
+
+test('scope violations and partial failures block further execution',async t=>{
+  const {call,planner,base,git} = fixture(t)
+  for (const status of ['success','failed','timeout']) {
+    const prepared = await call([...goal,'--prepare'],planner([doc,regression]))
+    const failed = await call(['resume',prepared.id,'--execute'],async (dir,_,__,___,detail)=>{
+      writeFileSync(join(dir,'unexpected.txt'),'unexpected')
+      detail.stdout = completed('Changed a file')
+      return status
+    })
+    assert.equal(failed.result,'blocked')
+    assert.equal(failed.tasks[1].status,'pending')
+    assert.equal(git(['rev-parse',failed.branch]).trim(),base)
+    await assert.rejects(call(['resume',prepared.id,'--execute']),/blocked/)
+  }
+})
+
+test('unverified GUT output blocks checkpoint and leaves validation evidence',async t=>{
+  const {call,planner,base,git} = fixture(t)
+  const prepared = await call([...goal,'--prepare'],planner([{...regression,dependsOn:[]}]))
+  const failed = await call(['resume',prepared.id,'--execute'],async(dir,command,seconds,prompt,detail)=>{
+    detail.exitCode = 0
+    if (prompt) {
+      writeFileSync(join(dir,'tests/test_time.gd'),'# changed\n')
+      detail.stdout = completed('Added an assertion')
+    } else if (command[1].includes('--import')) detail.godotImportScan = {complete:true,errors:[]}
+    return 'success'
+  })
+  assert.equal(failed.result,'blocked')
+  assert.equal(failed.tasks[0].tests[0].result,'unverified')
+  assert.equal(git(['rev-parse',failed.branch]).trim(),base)
+})
+
+test('changed-file cap blocks otherwise allowed edits',async t=>{
+  const {call,planner,base,git} = fixture(t)
+  const wider = {...doc,files:['README.md','docs/notes.md'],maxChangedFiles:1}
+  const prepared = await call([...goal,'--prepare'],planner([wider]))
+  const result = await call(['resume',prepared.id,'--execute'],async (dir,_,__,___,detail)=>{
+    mkdirSync(join(dir,'docs'))
+    writeFileSync(join(dir,'docs','notes.md'),'extra file\n')
+    writeFileSync(join(dir,'README.md'),'corrected\n')
+    detail.stdout = completed('Edited documentation')
+    return 'success'
+  })
+  assert.equal(result.result,'blocked')
+  assert.match(result.stop.message,/Changed-file limit/)
+  assert.equal(git(['rev-parse',result.branch]).trim(),base)
+})
+
+test('check-only tasks skip workers and consume an attempt without a commit',async t=>{
+  const {call,planner,base} = fixture(t)
+  const review = {...regression,instruction:'Run targeted GUT',dependsOn:[],maxChangedFiles:0,files:[]}
+  const prepared = await call([...goal,'--prepare'],planner([review]))
+  const result = await call(['resume',prepared.id,'--execute'],async (_,command,__,prompt,detail)=>{
+    assert.equal(prompt,undefined)
+    detail.exitCode = 0
+    if (command[1].includes('--import')) detail.godotImportScan = {complete:true,errors:[]}
+    else detail.stdout = passing
+    return 'success'
+  },{OPENAI_API_KEY:'x',ANTHROPIC_API_KEY:'x'})
+  assert.equal(result.result,'success')
+  assert.equal(result.attempts,1)
+  assert.equal(result.head,base)
+})
+
+test('validation argument checks and worker constraints',()=>{
+  const tools = {godot:mockGodot}
+  assert.throws(()=>validation('gut','test_x;ls',tools))
+  assert.throws(()=>validation('visual','60',tools),/No visual check/)
+  assert.throws(()=>validation('visual','601',{...tools,visual:'tools/visual_check.sh'}))
+  assert.deepEqual(validation('visual','30',{...tools,visual:'tools/visual_check.sh'})[1],['tools/visual_check.sh','30'])
+  const gut = validation('gut','test_time',tools)
+  assert.equal(gut[0],mockGodot)
+  assert.deepEqual(gut[1].slice(0,6),['--headless','--path','.','-s','res://addons/gut/gut_cmdln.gd','-gdisable_colors'])
+  assert.ok(gut[1].includes('-gexit') && gut[1].includes('-gselect=test_time'))
+  assert.ok(gut[1].some(a=>/^-gpost_run_script=.*\/finish_audio\.gd$/.test(a)))
+  assert.ok(gut[1].includes('-gfailure_error_types=engine,gut,push_error'))
+  assert.ok(!validation('gut',undefined,tools)[1].some(a=>a.startsWith('-gselect')))
+  assert.deepEqual(validation('gut','test_a',{...tools,gutScript:'lib/gut/cmd.gd',gutDirs:['res://test/unit']})[1]
+    .filter(a=>a.startsWith('-gdir')||a.startsWith('res://')),['res://lib/gut/cmd.gd','-gdir=res://test/unit'])
+  assert.throws(()=>validation('import',undefined,{godot:'relative/godot.exe'}),/absolute/)
+  assert.ok(validation('import',undefined,tools)[1].includes('--headless'))
+  const claude = worker({provider:'claude',model:'m'})[1]
+  assert.ok(claude.includes('--strict-mcp-config') && claude.includes('--disallowed-tools'))
+  const codex = worker({provider:'codex',model:'m'})[1].join(' ')
+  assert.ok(codex.includes('--ignore-user-config') && codex.includes('--sandbox workspace-write') &&
+    codex.includes('--no-subagents') && !codex.includes('danger'))
+  const exec = worker({provider:'codex',model:'m',readOnly:true})[1]
+  const at = exec.indexOf('exec')
+  assert.deepEqual(exec.slice(at+1,at+3),['-c','approval_policy="never"'])
+  assert.ok(!exec.join(' ').includes('approvals_reviewer') && exec.includes('read-only'))
+  assert.equal(exec.includes('windows.sandbox="elevated"'),process.platform === 'win32')
+  assert.equal(sanitize('token=hunter2'),'token=[redacted]')
+})
+
+test('Node stand-in captures bounded output and times out',async()=>{
+  const detail = {capture:8}
+  assert.equal(await run(process.cwd(),[process.execPath,['-e','console.log("x".repeat(100))']],3,undefined,detail),'success')
+  assert.equal(detail.stdout.length,8)
+  assert.equal(detail.truncated,true)
+  assert.equal(await run(process.cwd(),[process.execPath,['-e','setInterval(()=>{},1000)']],0.3,'mock'),'timeout')
+})
+
+test('Godot scanner matches split markers and preserves line boundaries',async()=>{
+  for (const [chunks, marker] of [
+    [['ERR', 'OR: at the start'], 'ERROR:'],
+    [['SC', 'RIPT ER', 'ROR: details'], 'SCRIPT ERROR'],
+    [['progress\r', 'ER', 'ROR: details'], 'ERROR:'],
+    [['prefix ', 'Parse Err', 'or'], 'Parse Error'],
+    [['prefix ', 'Fa', 'iled to load'], 'Failed to load'],
+    [['long progress without a newline '.repeat(100), 'ER', 'ROR: in the middle'], null]
+  ]) {
+    const stream = new PassThrough()
+    const scan = scanGodotOutput(stream)
+    const ended = new Promise(resolve => stream.once('end', resolve))
+    for (const chunk of chunks) stream.write(chunk)
+    stream.end()
+    await ended
+    assert.deepEqual(scan,{ended:true,failed:false,marker})
+  }
+  const interrupted = new PassThrough()
+  const scan = scanGodotOutput(interrupted)
+  const closed = new Promise(resolve => interrupted.once('close', resolve))
+  interrupted.destroy(Error('mock read failure'))
+  await closed
+  assert.deepEqual(scan,{ended:false,failed:true,marker:null})
+})
+
+test('uncached UI requires a clean second import and never masks other errors',async()=>{
+  const cold = 'ERROR: Unable to open file: res://.godot/imported/arrow.png-'+'a'.repeat(32)+'.ctex.\r\n'+
+    'ERROR: Failed loading resource: res://assets/ui/cursors/arrow.png.\r\n'
+  for (const [fresh,first,second,expected] of [
+    [true,cold,'',2], [false,cold,'',1], [true,cold,cold,2],
+    [true,cold+'ERROR: unexpected failure\n','',1],
+    [true,'SCRIPT ERROR: bad input\n'+cold,'',1],
+    [true,cold,'ERROR: missing asset',2]
+  ]) {
+    let calls = 0
+    const result = {}
+    const execute = (_,cmd,seconds,input,detail)=>{
+      const message = calls++ ? second : first
+      return run(process.cwd(),[process.execPath,['-e','process.stderr.write('+JSON.stringify(message)+')']],5,input,detail)
+    }
+    const check = verifyImport(process.cwd(),result,execute,fresh,()=>{},{godot:mockGodot})
+    if (fresh && first === cold && !second) {
+      await check
+      assert.equal(result.initialImport.reason,'uncached-project-ui')
+      assert.equal(result.import.errors,undefined)
+    } else await assert.rejects(check,/emitted errors/)
+    assert.equal(calls,expected)
+  }
+})
+
+test('goal import gates on complete stream checks independently of output capture',async t=>{
+  const flood = 'const progress = "Importing...\\n".repeat(12000);'
+  const scenarios = [
+    ['long clean output', `${flood} process.stdout.write(progress); process.stderr.write(progress);`, null],
+    ['errors outside both captured tails', `${flood}
+      process.stdout.write(progress + 'SCRIPT ERROR: token=private-stdout\\n' + progress);
+      process.stderr.write(progress + 'ERROR: token=private-stderr\\n' + progress);`, /emitted errors/],
+    ['incomplete scan', null, /scan did not complete/],
+    ['nonzero exit', 'process.exitCode = 2', /process failed/],
+    ['timeout', 'setInterval(() => {}, 1000)', /process failed/]
+  ]
+  for (const [name, script, blocker] of scenarios) await t.test(name,async t=>{
+    const {call,planner,base,local} = fixture(t)
+    const review = {...regression,instruction:'Run targeted GUT',dependsOn:[],maxChangedFiles:0,files:[]}
+    const prepared = await call([...goal,'--prepare'],planner([review]))
+    let gutCalls = 0
+    const result = await call(['resume',prepared.id,'--execute'],async (dir,command,__,prompt,detail)=>{
+      assert.equal(prompt,undefined)
+      if (!command[1].includes('--import')) {
+        gutCalls++
+        Object.assign(detail,{exitCode:0,stdout:passing})
+        return 'success'
+      }
+      if (script === null) {
+        detail.exitCode = 0
+        detail.godotImportScan = {complete:false,errors:[]}
+        return 'success'
+      }
+      const status = await run(dir,[process.execPath,['-e',script]],name === 'timeout' ? 0.5 : 5,undefined,detail)
+      if (script.includes(flood)) {
+        assert.equal(detail.truncated,true)
+        assert.doesNotMatch(detail.stdout + detail.stderr,/private-|SCRIPT ERROR|^ERROR:/m)
+      }
+      return status
+    })
+    const validation = result.tasks[0].import
+    assert.equal(gutCalls,blocker ? 0 : 1)
+    assert.equal(result.head,base)
+    if (blocker) {
+      assert.equal(result.result,'blocked')
+      assert.match(result.stop.message,blocker)
+    } else {
+      assert.equal(result.result,'success')
+      assert.deepEqual(validation,{result:'success',exitCode:0,scanComplete:true})
+    }
+    if (name.startsWith('errors')) {
+      assert.deepEqual(validation.errors,[
+        {stream:'stdout',marker:'SCRIPT ERROR'},
+        {stream:'stderr',marker:'ERROR:'}
+      ])
+      const saved = readFileSync(join(local,'queues',`${prepared.id}.json`),'utf8')
+      assert.doesNotMatch(saved,/private-|Importing/)
+    }
+    if (name === 'timeout') assert.equal(validation.scanComplete,false)
+  })
+})
+
+const memory = files => ({
+  stat:(_,path)=>({isSymbolicLink:()=>files[path].link===true,isFile:()=>true,size:files[path].text.length}),
+  read:(_,path)=>files[path].text
+})
+
+test('context honours file, byte and total limits deterministically',()=>{
+  const files = {}
+  for (let i = 0; i < 20; i++) files[`docs/time_note_${String(i).padStart(2,'0')}.md`] = {text:'line of text\n'.repeat(1000)}
+  const tracked = Object.keys(files).reverse()
+  const first = collectContext('Improve the time note docs',tracked,'x',memory(files))
+  const second = collectContext('Improve the time note docs',[...tracked].reverse(),'x',memory(files))
+  assert.deepEqual(first.files.map(f=>f.path),second.files.map(f=>f.path))
+  assert.equal(first.files.length,limits.maxFiles)
+  assert.ok(first.files.every(f=>f.bytes<=limits.maxFileBytes&&f.truncated&&f.text.endsWith('text')))
+  assert.ok(first.totalBytes<=limits.maxTotalBytes)
+  assert.equal(first.files[0].path,'docs/time_note_00.md')
+  const named = collectContext('Fix docs/time_note_17.md',tracked,'x',memory(files))
+  assert.equal(named.files[0].path,'docs/time_note_17.md')
+  assert.equal(collectContext('Fix something vague',tracked,'x',memory(files)).files.length,0)
+  assert.ok(goalTerms('x '.repeat(5000)+'abcd efgh').words.length<=limits.maxGoalWords)
+})
+
+test('context excludes unsafe paths, secrets, vendor, generated and untracked files',()=>{
+  for (const bad of ['../x.md','/etc/x.md','C:/x.md','docs\\x.md','docs/.hidden.md','docs/a//b.md','docs/NUL.md','-x.md',
+    '.vendor/pack/readme.md','.godot/a.json','addons/gut/x.gd','assets/tilesets/a.tres','assets/art/a.png','data/a.import',
+    '.env','docs/secrets.md','docs/api_token.json','tools/ai-orchestrator/local/config.json','test_frames/a.txt','x.pem',
+    'scripts/a.gd.uid','docs/'+'a'.repeat(200)+'.md',null,42]) assert.equal(contextPathOk(bad),false,String(bad))
+  for (const ok of ['README.md','scripts/inn/pet.gd','data/items.json','scenes/world/a.tscn']) assert.equal(contextPathOk(ok),true,ok)
+  const files = {
+    'docs/pet_guide.md':{text:'fine'},'docs/pet_keys.md':{text:'api_key = abcdefghijklmnop1234'},
+    'docs/pet_link.md':{text:'fine',link:true},'docs/pet_bin.md':{text:'a\0b'},
+    'docs/pet_pem.md':{text:'-----BEGIN RSA PRIVATE KEY-----'}
+  }
+  const result = collectContext('pet docs',[...Object.keys(files),'docs/pet_untracked_missing.md','.vendor/pet.md'],'x',memory(files))
+  assert.deepEqual(result.files.map(f=>f.path),['docs/pet_guide.md'])
+  assert.deepEqual([result.skipped.secret,result.skipped.unsafe,result.skipped.binary,result.skipped.unreadable,result.skipped.path],[2,1,1,1,1])
+  assert.ok(!JSON.stringify(result).includes('abcdefghij'))
+})
+
+test('model tier follows scope; risk and approval stay independent',()=>{
+  assert.equal(modelLevel('Fix a comment typo',['scripts/a.gd']),0)
+  assert.equal(modelLevel('Add one regression assertion',['tests/test_a.gd']),0)
+  assert.equal(modelLevel('Tweak the pet bowl position',['scripts/inn/pet.gd']),1)
+  assert.equal(modelLevel('Fix typo in all docs everywhere',['docs/a.md']),1)
+  assert.equal(modelLevel('Fix typos',['a.md','b.md','c.md']),1)
+  assert.equal(modelLevel('Refactor the save system',['scripts/a.gd']),2)
+  const long = 'Fix a spelling typo in the README. '+'Keep the meaning and wording of every unrelated line exactly as it is. '.repeat(10)
+  assert.ok(long.length>500)
+  assert.equal(modelLevel(long.replace('every','the'),['README.md']),1)
+  assert.equal(modelLevel('Fix a comment typo '+'x'.repeat(400),['docs/a.md']),1)
+  assert.equal(plan('Fix a comment typo',config,[],undefined,{},false,['scripts/a.gd']).tier,'economic')
+  assert.equal(plan('Fix typo in the README',config,[],undefined,{},false,['README.md']).risk,'low')
+  const docOnly = {...doc,instruction:long.replace('every','the')}
+  assert.equal(validatePlan({tasks:[docOnly]},1)[0].risk,'high')
+})
+
+test('missing context stops at Luna; complexity escalates once; failures say why',async t=>{
+  const {call,local,planner} = fixture(t)
+  const goal = ['goal','Fix a typo in the README']
+  const models = []
+  const seen = []
+  const reply = (stdout,status='success',extra={}) => async (_,command,__,prompt,detail)=>{
+    models.push(command[1][command[1].indexOf('--model')+1])
+    seen.push(prompt)
+    Object.assign(detail,{stdout,exitCode:status==='success'?0:1,...extra})
+    return status
+  }
+  await assert.rejects(call([...goal,'--prepare'],reply('{"status":"needs-context","missing":"name a file token=hunter2"}')),
+    err=>/more context/.test(err.message)&&!err.message.includes('hunter2'))
+  assert.deepEqual(models,['luna'])
+  assert.ok(seen[0].includes('README.md')&&seen[0].includes('Pre-collected context'))
+  models.length = 0
+  await assert.rejects(call([...goal,'--prepare'],reply('{"status":"needs-context","extra":1}')),/unusable/)
+  assert.deepEqual(models,['luna','sol'])
+  models.length = 0
+  await assert.rejects(call([...goal,'--prepare'],reply('{"status":"needs-escalation","reason":"missing-context"}')),/unusable/)
+  assert.deepEqual(models,['luna','sol'])
+  models.length = 0
+  const fake = async (dir,command,seconds,prompt,detail)=>{
+    if (!models.length) { models.push('luna'); Object.assign(detail,{stdout:'{"status":"needs-escalation","reason":"complexity"}',exitCode:0}); return 'success' }
+    models.push('sol'); return planner()(dir,command,seconds,prompt,detail)
+  }
+  assert.equal((await call([...goal,'--prepare'],fake)).result,'prepared')
+  assert.deepEqual(models,['luna','sol'])
+  await assert.rejects(call([...goal,'--prepare'],reply('',  'failed',{stderr:'Error 429 rate limit for user a@b.com'})),
+    err=>/\(quota\)/.test(err.message)&&!err.message.includes('a@b.com'))
+  assert.equal(readFileSync(join(local,'history.jsonl'),'utf8').includes('hunter2'),false)
+  assert.equal(failureReason('timeout').kind,'timeout')
+  assert.equal(failureReason('launch-error',{errorCode:'ENOENT'}).kind,'launch')
+  assert.equal(failureReason('failed',{stderr:'please log in',exitCode:1}).kind,'auth')
+  assert.equal(failureReason('failed',{stderr:'context window exceeded'}).kind,'context-limit')
+  assert.equal(failureReason('failed',{stderr:'boom'}).kind,'worker-failed')
+})
+
+test('Windows Git LFS worktree creation: ordered, offline, hook-isolated',t=>{
+  const base = mkdtempSync(join(tmpdir(),'inn Test User-'))
+  t.after(()=>rmSync(base,{recursive:true,force:true}))
+  const tree = join(base,'worktrees','11111111-1111-1111-1111-111111111111')
+  const head = 'a'.repeat(40)
+  const calls = []
+  let lfs = true
+  const fake = (dir,args)=>{
+    calls.push([dir,args])
+    if (args[0]==='worktree') {
+      mkdirSync(tree,{recursive:true})
+      writeFileSync(join(tree,'.gitattributes'),lfs ? '*.png filter=lfs diff=lfs merge=lfs -text\n' : '*.gd text\n')
+    }
+    if (args[0]==='symbolic-ref') return 'refs/heads/ai-goal/x\n'
+    if (args[0]==='rev-parse') return args.includes('--show-toplevel')?tree+'\n':args.includes('--git-common-dir')?base+'\n':head+'\n'
+    return ''
+  }
+  createWorktree(fake,base,tree,'ai-goal/x',head)
+  assert.deepEqual(calls[0],[base,['worktree','add','-b','ai-goal/x','--',tree,head]])
+  assert.deepEqual(calls[1],[tree,['lfs','checkout']])
+  assert.ok(calls.every(([,args])=>!['push','fetch','pull','clone'].includes(args[0])&&!(args[0]==='lfs'&&args[1]!=='checkout')))
+  assert.ok(calls.at(-1)[1].includes('status'))
+  lfs = false
+  calls.length = 0
+  rmSync(tree,{recursive:true,force:true})
+  createWorktree(fake,base,tree,'ai-goal/x',head)
+  assert.ok(!calls.some(([,args])=>args[0]==='lfs'),'repositories without LFS skip the checkout')
+  rmSync(tree,{recursive:true,force:true})
+  const dirty = (dir,args)=>args[0]==='status'?' M a.md\0':fake(dir,args)
+  assert.throws(()=>createWorktree(dirty,base,tree,'ai-goal/x',head),/dirty/)
+  // gitCommand: LFS smudge off, inherited GIT_* removed, hooks redirected to an empty temp dir.
+  let seen
+  const spawn = (exe,args,opts)=>{ seen={exe,args,opts}; return {status:0,stdout:'ok'} }
+  assert.equal(gitCommand(base,['lfs','checkout'],spawn,{GIT_DIR:'C:\\evil',GIT_SSH_COMMAND:'x',PATH:'p',SystemRoot:'C:\\Windows'}),'ok')
+  assert.equal(seen.opts.env.GIT_LFS_SKIP_SMUDGE,'1')
+  assert.equal(seen.opts.env.GIT_TERMINAL_PROMPT,'0')
+  assert.equal(seen.opts.env.GIT_DIR,undefined)
+  assert.equal(seen.opts.env.GIT_SSH_COMMAND,undefined)
+  assert.equal(seen.opts.env.PATH,'p')
+  const hooks = seen.args[seen.args.indexOf('-c')+1]
+  assert.ok(hooks.startsWith('core.hooksPath=')&&!hooks.includes('\\'))
+  assert.ok(seen.opts.windowsHide&&seen.args.slice(-2).join(' ')==='lfs checkout')
+  assert.throws(()=>gitCommand(base,['status'],()=>({status:1}),{}),/failed/)
+})
+
+const inputId = '01234567-0000-0000-0000-0123456789ab'
+function submitFixture(t, tasks) {
+  const f = fixture(t)
+  mkdirSync(join(f.local,'plans'))
+  writeFileSync(join(f.local,'plans',inputId+'.json'),JSON.stringify({tasks}))
+  return {...f, submit:['submit',inputId]}
+}
+
+test('direct preview and preparation skip planners and resume on an isolated branch',async t=>{
+  const {call,submit,local,cwd} = submitFixture(t,[{...regression,risk:'high'},doc])
+  const preview = await call(submit)
+  assert.deepEqual(preview.tasks.map(task=>task.id),['docs','regression'])
+  assert.equal(existsSync(join(local,'queues')),false)
+  await assert.rejects(call([...submit,'--prepare','--max-tasks','1']),/task count/)
+  const saved = await call([...submit,'--prepare'])
+  assert.equal(existsSync(join(local,'history.jsonl')),false)
+  const result = await call(['resume',saved.id,'--execute'],async (dir,cmd,seconds,prompt,detail)=>{
+    assert.notEqual(dir,cwd)
+    writeFileSync(join(dir,'README.md'),'corrected\n')
+    Object.assign(detail,{exitCode:0,stdout:completed('Fixed typo')})
+    return 'success'
+  })
+  assert.equal(result.tasks[0].status,'done')
+  assert.equal(result.stop.kind,'approval')
+  assert.equal(result.attempts,1)
+})
+
+test('direct submission rejects path traversal, unsafe scope and approval shortcuts',async t=>{
+  const {call,submit,local} = submitFixture(t,[{...doc,files:['../README.md']}])
+  await assert.rejects(call(['submit','../config']),/UUID/)
+  await assert.rejects(call([...submit,'--execute','--approve-task','docs']))
+  await assert.rejects(call([...submit,'--execute']),/allowed paths/)
+  assert.equal(existsSync(join(local,'queues')),false)
+  assert.equal(existsSync(join(local,'lock')),false)
+})
+
+test('preview counts the last 40 AI attempts even after local checks',async t=>{
+  const {local,call} = fixture(t)
+  const rows = [{action:'task',provider:'claude',estimatedUnits:8},
+    ...Array.from({length:40},()=>({action:'gut'}))]
+  writeFileSync(join(local,'history.jsonl'),rows.map(row=>JSON.stringify(row)).join('\n'))
+  assert.equal((await call(['task',doc.instruction])).provider,'codex')
+})
+
+test('preview weights the requested tier while preserving inferred complexity',()=>{
+  const preview = plan(doc.instruction,config,[],'powerful',{})
+  assert.equal(preview.estimatedComplexity,'economic')
+  assert.equal(preview.estimatedUnits,8)
+})
+
+test('a contradictory GUT summary blocks a validation-only submission',async t=>{
+  const {call,submit} = submitFixture(t,[{...regression,instruction:'Run targeted GUT',
+    files:[],maxChangedFiles:0,dependsOn:[]}])
+  const report = await call([...submit,'--execute'],async (_,cmd,seconds,prompt,detail)=>{
+    detail.exitCode = 0
+    if (cmd[1].includes('--import')) detail.godotImportScan = {complete:true,errors:[]}
+    else detail.stdout = passing.replace('Failing Tests      0','Failing Tests      1')
+    return 'success'
+  })
+  assert.equal(report.result,'blocked')
+  assert.equal(report.tasks[0].tests[0].result,'unverified')
+})
+
+test('resume rejects incomplete passing evidence before reporting success',async t=>{
+  const {call,submit,local} = submitFixture(t,[{...regression,instruction:'Run targeted GUT',
+    files:[],maxChangedFiles:0,dependsOn:[]}])
+  const report = await call([...submit,'--execute'],async (_,cmd,seconds,prompt,detail)=>{
+    detail.exitCode = 0
+    if (cmd[1].includes('--import')) detail.godotImportScan = {complete:true,errors:[]}
+    else detail.stdout = passing
+    return 'success'
+  })
+  assert.equal(report.result,'success')
+  const path = join(local,'queues',report.id+'.json')
+  const queue = JSON.parse(readFileSync(path,'utf8'))
+  queue.results.regression.tests[0].passing = 0
+  writeFileSync(path,JSON.stringify(queue))
+  await assert.rejects(call(['resume',report.id]),/validation/)
+})
+
+test('quota distinguishes snapshots, paused providers and rolling estimates',async t=>{
+  const {local,call} = fixture(t)
+  const rows = [{provider:'claude',action:'task',estimatedUnits:8},
+    ...Array.from({length:40},()=>({provider:'codex',action:'planner',estimatedUnits:1})),
+    {action:'visual'}]
+  writeFileSync(join(local,'history.jsonl'),rows.map(row=>JSON.stringify(row)).join('\n'))
+  writeFileSync(join(local,'config.json'),JSON.stringify({...config,claude:{...entry,remainingPercent:0}}))
+  const report = await call(['quota'])
+  assert.equal(report.attempts,40)
+  assert.equal(report.providers[0].estimatedUnits,0)
+  assert.deepEqual(report.providers[0].blockers,['paused'])
+  assert.equal(report.providers[1].manualRemainingPercent,null)
+  assert.equal(report.providers[1].planners,40)
+  assert.equal(report.routes.standard,'codex')
+  const paused = await call(['quota'],assert.fail,{OPENAI_API_KEY:'private-value'})
+  assert.equal(paused.routes.standard,null)
+  assert.ok(!JSON.stringify(paused).includes('private-value'))
+})
+
+test('health reports missing tools and preserves active locks without launching workers',async t=>{
+  const {cwd,local} = fixture(t)
+  const probe = isFile=>main(['health'],cwd,assert.fail,{},{
+    gitRun:(_,args)=>args[0]==='lfs'?'git-lfs/3':'',isFile})
+  assert.equal((await probe(()=>true)).result,'success')
+  mkdirSync(join(local,'lock'))
+  const report = await probe(()=>false)
+  assert.equal(report.result,'attention')
+  assert.deepEqual(report.issues.map(i=>i.name),['lock','project','godot','gut','claude','codex'])
+  assert.ok(existsSync(join(local,'lock')))
+  assert.ok(!existsSync(join(local,'history.jsonl')))
+})
+
+test('diagnose reads import evidence without rerunning or changing a blocked queue',async t=>{
+  const {call,local,submit} = submitFixture(t,[{...regression,instruction:'Run targeted GUT',
+    files:[],maxChangedFiles:0,dependsOn:[]}])
+  const result = await call([...submit,'--execute'],async (_,cmd,seconds,prompt,detail)=>{
+    detail.exitCode = 0
+    detail.godotImportScan = {complete:true,errors:[{stream:'stderr',marker:'ERROR:'}]}
+    return 'success'
+  })
+  const path = join(local,'queues',result.id+'.json')
+  const before = readFileSync(path,'utf8')
+  const info = await call(['diagnose',result.id])
+  assert.equal(info.state,'blocked')
+  assert.equal(info.reason,'error-markers')
+  assert.equal(info.exitCode,0)
+  assert.equal(readFileSync(path,'utf8'),before)
+  for (const args of [['health'],['quota'],['diagnose',result.id]])
+    await assert.rejects(call([...args,'--execute']))
+  await assert.rejects(call(['diagnose','../config']))
+})
+
+test('automatic review blocks a new breakpoint before import and checkpoint',async t=>{
+  const {call,submit,base,git} = submitFixture(t,[{...regression,dependsOn:[],files:['tests/test_new.gd']}])
+  const result = await call([...submit,'--execute'],async (dir,cmd,seconds,prompt,detail)=>{
+    assert.ok(prompt)
+    writeFileSync(join(dir,'tests/test_new.gd'),'func test_one():\n\tbreakpoint\n')
+    Object.assign(detail,{exitCode:0,stdout:completed('Added test')})
+    return 'success'
+  })
+  assert.equal(result.result,'blocked')
+  assert.equal(result.tasks[0].review.findings[0].line,2)
+  assert.equal((await call(['diagnose',result.id])).stage,'review')
+  assert.equal(git(['rev-parse',result.branch]).trim(),base)
+})
+
+test('review inspects tracked changes and history preserves retries across models',async t=>{
+  const {call,submit,local} = submitFixture(t,[doc])
+  const first = await call([...submit,'--execute'],async()=> 'failed')
+  const report = await call(['resume',first.id,'--execute'],async(dir,cmd,seconds,prompt,detail)=>{
+    writeFileSync(join(dir,'README.md'),'new text\n')
+    Object.assign(detail,{exitCode:0,stdout:completed('Updated')})
+    return 'success'
+  })
+  assert.deepEqual(report.tasks[0].review.changes,[{file:'README.md',added:1,removed:1,blocked:false}])
+  writeFileSync(join(local,'queues','bad.json'),'{')
+  const history = await call(['history'])
+  assert.equal(history.tasks[0].status,'done')
+  assert.equal(history.runs.length,2)
+  assert.equal(history.runs[0].responseStatus,'complete')
+  assert.equal(history.runs[1].workerResult,'failed')
+  assert.equal(history.runs[1].responseStatus,undefined)
+  assert.equal(history.unattributedAttempts,0)
+  assert.deepEqual(history.performance.map(g=>g.completionPercent),[0,100])
+  assert.deepEqual(history.skipped,['bad.json'])
+  assert.ok(!JSON.stringify(history).includes(doc.instruction))
+  await assert.rejects(call(['history','--execute']))
+})
+
+test('legacy evidence requires a unique assignment and distinguishes validation blocks', async t=>{
+  const {call,submit,local} = submitFixture(t,[doc])
+  const blocked = await call([...submit,'--execute'],async (_,cmd,seconds,prompt,detail)=>{
+    Object.assign(detail,{exitCode:0,stdout:completed('No changes')})
+    return 'success'
+  })
+  const path = join(local,'queues',blocked.id+'.json')
+  const queue = JSON.parse(readFileSync(path,'utf8'))
+  delete queue.results.docs.runs
+  writeFileSync(path,JSON.stringify(queue))
+  const panel = await call(['workers'])
+  assert.equal(panel.recent[0].provider,'claude')
+  assert.equal(panel.recent[0].source,'matched-history')
+  assert.equal(panel.recent[0].workerResult,'success')
+  assert.equal(panel.recent[0].status,'blocked')
+  assert.equal(panel.recent[0].responseStatus,undefined)
+  assert.equal(panel.providers[0].workerAttempts,1)
+  const log = join(local,'history.jsonl')
+  writeFileSync(log,readFileSync(log,'utf8').repeat(2))
+  assert.equal((await call(['history'])).unattributedAttempts,1)
+})
+
+test('worker panel controls future routing under lock without changing account settings',async t=>{
+  const {call,local,submit} = submitFixture(t,[doc])
+  const configPath = join(local,'config.json')
+  const before = readFileSync(configPath,'utf8')
+  await call(['pause-worker','claude'])
+  assert.equal((await call(['workers'])).routes.economic,'claude')
+  await call(['pause-worker','claude','--execute'])
+  assert.equal((await call(['task',doc.instruction])).provider,'codex')
+  await call(['pause-worker','codex','--execute'])
+  const saved = await call([...submit,'--execute'])
+  assert.equal(saved.result,'scheduling')
+  assert.equal(saved.attempts,0)
+  const panel = await call(['workers'])
+  assert.equal(panel.outstanding[0].id,saved.id)
+  assert.equal(panel.routes.economic,null)
+  await call(['enable-worker','codex','--execute'])
+  assert.equal((await call(['workers'])).routes.economic,'codex')
+  assert.equal(readFileSync(configPath,'utf8'),before)
+  assert.equal(existsSync(join(local,'history.jsonl')),false)
+  await assert.rejects(call(['pause-worker','../config','--execute']))
+  mkdirSync(join(local,'lock'))
+  await assert.rejects(call(['enable-worker','claude','--execute']),/lock/)
+})
+
+// ---- Manager (Astra) loop ----------------------------------------------------------------
+const managed = {...config,codex:{...config.codex,manager:{primary:'sol',fallback:'luna'}}}
+const managerGoal = ['manage','Correct project documentation and improve test coverage']
+const modelOf = command => command[1][command[1].indexOf('--model')+1]
+const isManager = prompt => typeof prompt === 'string' && prompt.includes('You are the MANAGER')
+
+function managedFixture(t) {
+  const f = fixture(t)
+  writeFileSync(join(f.local,'config.json'),JSON.stringify(managed))
+  return f
+}
+
+// Manager replies, mock workers, import and GUT in one fake CLI.
+function team({plan, review = ()=>({decision:'accept',reason:'Does the task'}), calls = []}) {
+  return async (dir,command,seconds,prompt,detail)=>{
+    detail.exitCode = 0
+    if (isManager(prompt)) {
+      assert.ok(command[1].includes('read-only'))
+      const purpose = prompt.includes('reviewing one worker change') ? 'review' : 'plan'
+      calls.push({purpose,model:modelOf(command),prompt})
+      detail.stdout = JSON.stringify(purpose === 'plan' ? plan : review(prompt))
+      return 'success'
+    }
+    if (prompt) {
+      calls.push({purpose:'worker',provider:command[1][0] === '-p' ? 'claude' : 'codex',prompt})
+      if (prompt.includes('README.md')) writeFileSync(join(dir,'README.md'),'corrected\n')
+      else writeFileSync(join(dir,'tests/test_time.gd'),'# assert regression\n')
+      detail.stdout = completed('Edited the scoped file')
+    } else if (command[1].includes('--import')) {
+      detail.stdout = 'Import complete'
+      detail.godotImportScan = {complete:true,errors:[]}
+    } else detail.stdout = passing
+    return 'success'
+  }
+}
+
+test('manage preview names the manager models and never launches a CLI',async t=>{
+  const {call,local} = managedFixture(t)
+  const preview = await call([...managerGoal])
+  assert.deepEqual(preview.manager,{models:['sol','luna'],maxCalls:10})
+  await assert.rejects(call([...managerGoal,'--max-manager-calls','41']),/manager call budget/)
+  await assert.rejects(call(['goal','Fix the README typo','--max-manager-calls','3']),/only to manage/)
+  await assert.rejects(call(['manage','Publish a build','--execute']),/manual/)
+  await assert.rejects(call([...managerGoal,'--prepare'],assert.fail,{OPENAI_API_KEY:'x'}),/No eligible manager/)
+  writeFileSync(join(local,'config.json'),JSON.stringify(config))
+  await assert.rejects(call([...managerGoal]),/No eligible manager/)
+  assert.equal(existsSync(join(local,'history.jsonl')),false)
+})
+
+test('manager plans, routes within caps, approves high risk and reviews before each commit',async t=>{
+  const {call,git,local,base} = managedFixture(t)
+  const calls = []
+  const plan = {tasks:[doc,{...regression,risk:'high'}],
+    routes:{docs:{provider:'codex',tier:'powerful'},regression:{provider:'claude',tier:'economic'}},
+    approvals:{regression:'Scoped test on an isolated branch',docs:'Not needed for low risk'}}
+  const result = await call([...managerGoal,'--execute'],team({plan,calls}))
+  assert.equal(result.result,'success',JSON.stringify(result.stop))
+  assert.deepEqual(calls.map(c=>c.purpose),['plan','worker','review','worker','review'])
+  assert.deepEqual(calls.filter(c=>c.purpose==='worker').map(c=>c.provider),['codex','claude'])
+  assert.ok(calls[0].prompt.includes('test rules'))
+  assert.ok(calls[2].prompt.includes('+corrected'))
+  const [docs,reg] = result.tasks
+  assert.deepEqual(docs.runs[0].route.adjusted,['tier-capped'])
+  assert.equal(docs.runs[0].tier,'standard')
+  assert.equal(docs.managerApproval,null)
+  assert.equal(reg.approvedBy,'manager')
+  assert.equal(reg.managerReview.decision,'accept')
+  assert.deepEqual(result.manager,{calls:3,maxCalls:10})
+  assert.equal(git(['rev-list','--count',`${base}..${result.branch}`]).trim(),'2')
+  const rows = readFileSync(join(local,'history.jsonl'),'utf8').trim().split('\n').map(l=>JSON.parse(l))
+  assert.deepEqual(rows.map(r=>r.action),['manager','task','manager','task','manager'])
+  const quota = await call(['quota'])
+  assert.equal(quota.providers[1].managers,3)
+  assert.deepEqual(quota.manager,{configured:['sol','luna'],eligible:['sol','luna']})
+})
+
+test('a manager rejection blocks the checkpoint and diagnose reports it',async t=>{
+  const {call,git,base} = managedFixture(t)
+  const result = await call([...managerGoal,'--execute'],team({plan:{tasks:[doc]},
+    review:()=>({decision:'reject',reason:'Changes meaning of the README'})}))
+  assert.equal(result.result,'blocked')
+  assert.match(result.stop.message,/Manager rejected the change/)
+  assert.equal(git(['rev-list','--count',`${base}..${result.branch}`]).trim(),'0')
+  const report = await call(['diagnose',result.id])
+  assert.equal(report.stage,'manager')
+  assert.equal(report.reason,'review-rejected')
+  assert.equal(report.decision,'Changes meaning of the README')
+})
+
+test('unapproved high risk waits for a human; bad decisions and exhausted budgets stop',async t=>{
+  const {call} = managedFixture(t)
+  const paused = await call([...managerGoal,'--execute'],team({plan:{tasks:[{...doc,risk:'high'}]}}))
+  assert.equal(paused.result,'approval')
+  for (const plan of [{tasks:[doc],routes:{docs:{provider:'gemini',tier:'economic'}}},
+    {tasks:[doc],routes:{other:{provider:'claude',tier:'economic'}}}, {tasks:[doc],extra:true}])
+    await assert.rejects(call([...managerGoal,'--prepare'],team({plan})),/manager|unusable/i)
+  const budget = await call([...managerGoal,'--execute','--max-manager-calls','1'],team({plan:{tasks:[doc]}}))
+  assert.equal(budget.result,'budget')
+  assert.equal(budget.attempts,0)
+})
+
+test('manager falls back from a quota failure to the second model once',async t=>{
+  const {call,local} = managedFixture(t)
+  const models = []
+  const fake = async (dir,command,seconds,prompt,detail)=>{
+    models.push(modelOf(command))
+    if (models.length === 1) { detail.stderr = 'Error: usage limit reached'; detail.exitCode = 1; return 'failed' }
+    return team({plan:{tasks:[doc]}})(dir,command,seconds,prompt,detail)
+  }
+  const prepared = await call([...managerGoal,'--prepare'],fake)
+  assert.equal(prepared.result,'prepared')
+  assert.deepEqual(models,['sol','luna'])
+  assert.deepEqual(prepared.manager,{calls:2,maxCalls:10})
+  const rows = readFileSync(join(local,'history.jsonl'),'utf8').trim().split('\n').map(l=>JSON.parse(l))
+  assert.deepEqual(rows.map(r=>[r.action,r.model,r.estimatedUnits]),[['manager','sol',8],['manager','luna',8]])
+  const auth = async (_,__,___,____,detail)=>{ detail.stderr = 'not logged in'; return 'failed' }
+  await assert.rejects(call([...managerGoal,'--prepare'],auth),/Manager call failed \(auth\)/)
+})
+
+test('route proposals respect balance and eligibility',async t=>{
+  const {routeTask} = await import('./plan.mjs')
+  const dir = mkdtempSync(join(tmpdir(),'route-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  const log = join(dir,'history.jsonl')
+  const task = {instruction:'Add a regression test assertion',files:['tests/test_time.gd']}
+  writeFileSync(log,JSON.stringify({action:'task',provider:'claude',estimatedUnits:8})+'\n'+
+    JSON.stringify({action:'task',provider:'claude',estimatedUnits:8})+'\n')
+  const balanced = routeTask(task,{config,log,env:{}},{provider:'claude',tier:'economic'})
+  assert.equal(balanced.provider,'codex')
+  assert.deepEqual(balanced.route.adjusted,['balance'])
+  const ineligible = routeTask(task,{config,log,env:{ANTHROPIC_API_KEY:'x'}},{provider:'claude',tier:'economic'})
+  assert.equal(ineligible.provider,'codex')
+  assert.deepEqual(ineligible.route.adjusted,['provider-ineligible'])
+  assert.equal(routeTask(task,{config,log,env:{}}).route.source,'rules')
+})
+
+// ---- GUT output: expected errors and Godot's exit-time leak report -------------------------
+const leak = 'ERROR: 1 resources still in use at exit (run with --verbose for details).'
+const gutRun = '= Run Summary\nTotals\n------\nScripts 1\nTests                 9\nPassing Tests         9\n---- All tests passed! ----\n'
+
+test('only the exit leak report after the GUT summary is tolerated',()=>{
+  assert.deepEqual(gutOutputErrors(gutRun+leak+'\r\n   at: clear (core/io/resource.cpp:810)\nexit=0\n'),{failed:false,exitLeaks:1})
+  assert.deepEqual(gutOutputErrors(gutRun+'ERROR: 12 resources still in use at exit (run with --verbose for details).\n'),{failed:false,exitLeaks:1})
+  for (const out of [
+    leak+'\n'+gutRun,                                                  // before the summary
+    gutRun+'ERROR: SaveManager: cannot write user://x.tmp\n',          // any other error after it
+    gutRun+'SCRIPT ERROR: Invalid call. Nonexistent function\n',
+    gutRun+'ERROR: 1 resources still in use at exit (run with --verbose for details). extra\n',
+    gutRun+'  '+leak+' Failed to load\n',
+    leak                                                               // no summary at all
+  ]) assert.equal(gutOutputErrors(out).failed,true,out)
+  assert.equal(gutOutputErrors(gutRun,leak).failed,true,'stderr is never filtered')
+  assert.deepEqual(gutOutputErrors(gutRun),{failed:false,exitLeaks:0})
+})
+
+test('an exit leak report no longer blocks a passing targeted GUT run',async t=>{
+  const {call,planner,base,git} = fixture(t)
+  const fake = out => async(dir,command,seconds,prompt,detail)=>{
+    detail.exitCode = 0
+    if (prompt) {
+      writeFileSync(join(dir,'tests/test_time.gd'),'# changed\n')
+      detail.stdout = completed('Added an assertion')
+    } else if (command[1].includes('--import')) detail.godotImportScan = {complete:true,errors:[]}
+    else {
+      assert.equal(command[1].at(-1),'-gfailure_error_types=engine,gut,push_error')
+      detail.stdout = out
+    }
+    return 'success'
+  }
+  const task = {...regression,dependsOn:[]}
+  const ok = await call(['resume',(await call([...goal,'--prepare'],planner([task]))).id,'--execute'],
+    fake(passing+leak+'\nexit=0  full log: .test-output/gut_last.log (80 lines)\n'))
+  assert.equal(ok.result,'success',JSON.stringify(ok.stop))
+  assert.deepEqual(ok.tasks[0].tests,[{selector:'test_time',result:'success',exitCode:0,count:1,passing:1,exitLeaks:1}])
+  assert.equal(git(['rev-list','--count',`${base}..${ok.branch}`]).trim(),'1')
+  assert.equal((await call(['resume',ok.id])).result,'preview')
+  const bad = await call(['resume',(await call([...goal,'--prepare'],planner([task]))).id,'--execute'],
+    fake(passing+'ERROR: Condition "!playback" is true.\n'))
+  assert.equal(bad.result,'blocked')
+  assert.equal(bad.tasks[0].tests[0].result,'unverified')
+})
+
+// ---- Project independence ---------------------------------------------------------------
+import { loadProjects, selectProject, normalizeProject, describeProjects, toolsFor } from './project.mjs'
+import { sensitiveFile } from './goal-plan.mjs'
+import { filterGut } from './process.mjs'
+import { goalCommand } from './goal.mjs'
+
+test('projects register by name, default sensibly and reject unsafe settings',t=>{
+  const home = mkdtempSync(join(tmpdir(),'projects-'))
+  t.after(()=>rmSync(home,{recursive:true,force:true}))
+  const a = join(home,'a'), b = join(home,'b')
+  writeFileSync(join(home,'project.json'),JSON.stringify({root:a}))
+  assert.deepEqual(loadProjects(home).projects.map(p=>[p.name,p.root]),[['default',a]])
+  writeFileSync(join(home,'projects.json'),JSON.stringify({projects:{one:{root:a},two:{root:b,editableDirs:['src'],
+    sensitive:['^src/net/'],gutDirs:['res://test'],gutScript:'addons/gut/gut_cmdln.gd',visual:'tools/look.sh'}}}))
+  const registry = loadProjects(home)
+  assert.equal(registry.default,null)
+  assert.throws(()=>selectProject(registry),/--project/)
+  assert.equal(selectProject(registry,'two').editableDirs[0],'src')
+  assert.throws(()=>selectProject(registry,'three'),/Unknown project/)
+  writeFileSync(join(home,'projects.json'),JSON.stringify({default:'one',projects:{one:{root:a}}}))
+  assert.equal(selectProject(loadProjects(home)).name,'one')
+  for (const bad of [{root:'relative'},{root:a,editableDirs:['addons']},{root:a,editableDirs:['../x']},
+    {root:a,sensitive:['(']},{root:a,gutScript:'../gut.gd'},{root:a,visual:'C:/x.sh'},{root:a,extra:1},
+    {root:a,gutDirs:['res://../x']}])
+    assert.throws(()=>normalizeProject('p',bad),JSON.stringify(bad))
+  assert.throws(()=>normalizeProject('Bad Name',{root:a}),/name/)
+  const view = describeProjects({default:'one',projects:[normalizeProject('one',{root:a})]},()=>false)
+  assert.deepEqual([view[0].godotProject,view[0].gut,view[0].default],[false,false,true])
+  assert.equal(toolsFor({godot:mockGodot},normalizeProject('one',{root:a}),{}).godot,mockGodot)
+  assert.equal(toolsFor({godot:mockGodot},normalizeProject('one',{root:a}),{GODOT:'C:/env/godot.exe'}).godot,'C:/env/godot.exe')
+})
+
+test('editable scope and risk follow the project, not one game layout',()=>{
+  for (const file of ['src/player/player.gd','game/ui/hud.tscn','main.gd','levels/one.json','test/test_x.gd'])
+    assert.equal(allowedPath(file),true,file)
+  for (const file of ['addons/gut/gut.gd','tools/x.gd','build/x.gd','assets/x.json','project.godot','.godot/x.gd','src/a.png'])
+    assert.equal(allowedPath(file),false,file)
+  const scoped = normalizeProject('p',{root:mockGodot.replace(/[^/]*$/,''),editableDirs:['src','test'],sensitive:['^src/net/']})
+  assert.equal(allowedPath('src/a.gd',scoped),true)
+  assert.equal(allowedPath('game/a.gd',scoped),false)
+  assert.equal(allowedPath('main.gd',scoped),false)
+  assert.equal(allowedPath('README.md',scoped),true)
+  assert.equal(sensitiveFile('src/net/peer.gd',scoped),true)
+  assert.equal(sensitiveFile('src/net/peer.gd'),false)
+  const task = {id:'fix',instruction:'Fix an off-by-one in the peer list',dependsOn:[],files:['src/net/peer.gd','test/test_peer.gd'],
+    maxChangedFiles:2,gut:['test_peer'],risk:'routine'}
+  assert.equal(validatePlan({tasks:[task]},1)[0].risk,'routine')
+  assert.equal(validatePlan({tasks:[task]},1,scoped)[0].risk,'high')
+  assert.throws(()=>validatePlan({tasks:[{...task,files:['game/x.gd']}]},1,scoped),/allowed paths/)
+})
+
+test('GUT output is read from both streams like a 2>&1 wrapper',async t=>{
+  const dir = mkdtempSync(join(tmpdir(),'gut-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  const out = new PassThrough(), err = new PassThrough()
+  const detail = {log:join(dir,'logs','run.log')}
+  const done = filterGut([out,err],detail)
+  out.write('Godot Engine v4\n* test_a\n')
+  err.write('ERROR: expected failure the test asserted\n   at: push_error\n')
+  out.write('SCRIPT ERROR: Parse Error: bad token\n')
+  out.write('\n==============================================\n= Run Summary\n==============================================\n\nTests 2\nPassing Tests 2\n')
+  out.end()
+  err.write('ERROR: 1 resources still in use at exit (run with --verbose for details).\n')
+  err.end()
+  await done
+  assert.equal(detail.stdout,'5:SCRIPT ERROR: Parse Error: bad token\n= Run Summary\nTests 2\nPassing Tests 2\n'+
+    'ERROR: 1 resources still in use at exit (run with --verbose for details).\n')
+  assert.deepEqual(gutOutputErrors(detail.stdout),{failed:true,exitLeaks:1})
+  assert.match(readFileSync(detail.log,'utf8'),/expected failure the test asserted/)
+  const big = new PassThrough(), small = {}
+  const ended = filterGut([big],small,40)
+  big.end('= Run Summary\n'+'x'.repeat(60)+'\n')
+  await ended
+  assert.equal(small.truncated,true)
+})
+
+test('cold import tolerance is generic and still demands a clean second import',async()=>{
+  const cold = 'ERROR: Unable to open file: res://.godot/imported/icon.svg-'+'b'.repeat(32)+'.ctex.\n'+
+    "ERROR: Cannot open file 'res://.godot/imported/Inter-Bold.ttf-"+'c'.repeat(32)+".fontdata'.\n"+
+    'ERROR: Failed loading resource: res://ui/main_theme.tres.\n'+
+    'ERROR: res://ui/main_theme.tres:3 - Parse Error: [ext_resource] referenced non-existent resource at: res://ui/fonts/Inter-Bold.ttf.\n'+
+    "ERROR: Error loading custom project theme 'res://ui/main_theme.tres'\n"
+  for (const [first,second,ok] of [[cold,'',true],[cold,cold,false],[cold+'ERROR: Something else broke\n','',false],
+    ['ERROR: Failed loading resource: res://ui/main_theme.tres.\n','',false]]) {
+    const result = {}
+    let calls = 0
+    const execute = (_,cmd,seconds,input,detail)=>run(process.cwd(),[process.execPath,['-e',
+      'process.stderr.write('+JSON.stringify(calls++ ? second : first)+')']],5,input,detail)
+    const checked = verifyImport(process.cwd(),result,execute,true,()=>{},{godot:mockGodot})
+    if (ok) { await checked; assert.equal(result.initialImport.reason,'uncached-project-ui') }
+    else await assert.rejects(checked,/emitted errors/)
+  }
+})
+
+test('queues remember their project and resume only there',async t=>{
+  const {cwd,local,planner,call} = fixture(t)
+  const prepared = await call([...goal,'--prepare'],planner())
+  assert.equal(prepared.project,'default')
+  const saved = JSON.parse(readFileSync(join(local,'queues',prepared.id+'.json'),'utf8'))
+  assert.deepEqual(saved.project,{name:'default',root:normalizeProject('default',{root:cwd}).root})
+  const other = normalizeProject('other',{root:join(cwd,'elsewhere')})
+  const resume = findProject => goalCommand({action:'resume',arg:prepared.id,values:{},project:other,findProject,local})
+  assert.equal((await resume(()=>normalizeProject('default',{root:cwd}))).tasks[0].status,'pending')
+  await assert.rejects(resume(()=>normalizeProject('default',{root:join(cwd,'moved')})),/root moved/)
+  await assert.rejects(resume(name=>{ throw Error('Unknown project '+name) }),/Unknown project default/)
+  assert.equal((await call(['projects'])).projects[0].godotProject,true)
+})
+
+test('health adds LFS and visual probes only for projects that use them',async t=>{
+  const {cwd} = fixture(t)
+  const names = async () => (await main(['health'],cwd,assert.fail,{},{gitRun:(_,args)=>args[0]==='lfs'?'':'' ,isFile:()=>true}))
+    .issues.map(i=>i.name)
+  assert.deepEqual(await names(),[])
+  writeFileSync(join(cwd,'.gitattributes'),'*.png filter=lfs diff=lfs merge=lfs -text\n')
+  assert.deepEqual(await names(),['lfs'])
+})
+
+// ---- Wrapped JSON replies -----------------------------------------------------------------
+import { parseReply } from './sanitize.mjs'
+
+test('replies may be wrapped in one fence or a sentence, never ambiguous',()=>{
+  assert.deepEqual(parseReply('{"status":"complete","summary":"x"}'),{status:'complete',summary:'x'})
+  assert.deepEqual(parseReply('Done.\n```json\n{"status":"complete","summary":"x"}\n```\n'),{status:'complete',summary:'x'})
+  assert.deepEqual(parseReply('```\n{"a":1}\n```'),{a:1})
+  assert.deepEqual(parseReply('I added the test. {"status":"complete","summary":"x"}'),{status:'complete',summary:'x'})
+  for (const text of ['','no json here','{broken','```json\n{"a":1}\n```\n```json\n{"a":2}\n```','{"a":1} and {"b":2}',undefined])
+    assert.equal(parseReply(text),undefined,String(text))
+})
+
+test('a fenced worker reply completes; an unreadable one is kept as a redacted sample',async t=>{
+  const {call,planner} = fixture(t)
+  const fake = stdout => async (dir,command,seconds,prompt,detail)=>{
+    detail.exitCode = 0
+    writeFileSync(join(dir,'README.md'),'corrected\n')
+    detail.stdout = stdout
+    return 'success'
+  }
+  const ok = await call(['resume',(await call([...goal,'--prepare'],planner())).id,'--execute'],
+    fake('Fixed it.\n```json\n{"status":"complete","summary":"Fixed the typo"}\n```\n'))
+  assert.equal(ok.result,'success',JSON.stringify(ok.stop))
+  assert.equal(ok.tasks[0].summary,'Fixed the typo')
+  assert.equal(ok.tasks[0].runs[0].responseStatus,'complete')
+  const bad = await call(['resume',(await call([...goal,'--prepare'],planner())).id,'--execute'],
+    fake('All done, I fixed the README. token=hunter2 '+'x'.repeat(900)))
+  assert.equal(bad.result,'blocked')
+  const sample = bad.tasks[0].worker.responseSample
+  assert.ok(sample.length <= 300 && !sample.includes('hunter2'),sample)
+  const report = await call(['diagnose',bad.id])
+  assert.equal(report.reason,'incomplete-or-unverified')
+  assert.equal(report.responseSample,sample)
+})
+
+test('a fenced manager review is accepted; an unreadable one blocks with a sample',async t=>{
+  const {call} = managedFixture(t)
+  const fenced = team({plan:{tasks:[doc]}})
+  const wrap = (base, wrapper) => async (dir,command,seconds,prompt,detail)=>{
+    const status = await base(dir,command,seconds,prompt,detail)
+    if (isManager(prompt) && prompt.includes('reviewing one worker change')) detail.stdout = wrapper(detail.stdout)
+    return status
+  }
+  const ok = await call([...managerGoal,'--execute'],wrap(fenced,s=>'Looks good.\n```json\n'+s+'\n```'))
+  assert.equal(ok.result,'success',JSON.stringify(ok.stop))
+  assert.equal(ok.tasks[0].managerReview.decision,'accept')
+  const bad = await call([...managerGoal,'--execute'],wrap(fenced,()=>'I think it is fine overall.'))
+  assert.equal(bad.result,'blocked')
+  assert.match(bad.stop.message,/no verifiable decision/)
+  assert.match(bad.tasks[0].managerResponseSample,/fine overall/)
+})
+
+test('diagnose reports a removed worktree and branch instead of pointing at them',async t=>{
+  const {call,git,cwd,submit} = submitFixture(t,[{...regression,instruction:'Run targeted GUT',
+    files:[],maxChangedFiles:0,dependsOn:[]}])
+  const result = await call([...submit,'--execute'],async (_,cmd,seconds,prompt,detail)=>{
+    detail.exitCode = 0
+    detail.godotImportScan = {complete:true,errors:[{stream:'stderr',marker:'ERROR:'}]}
+    return 'success'
+  })
+  const kept = await call(['diagnose',result.id])
+  assert.deepEqual(kept.preserved,{worktree:true,branch:true})
+  assert.match(kept.next,/preserved worktree/)
+  git(['worktree','remove','--force',result.worktree],cwd)
+  const branchOnly = await call(['diagnose',result.id])
+  assert.deepEqual(branchOnly.preserved,{worktree:false,branch:true})
+  assert.match(branchOnly.next,/worktree was removed.*branch/)
+  assert.equal(branchOnly.reason,'error-markers')
+  git(['branch','-D',result.branch],cwd)
+  const gone = await call(['diagnose',result.id])
+  assert.deepEqual(gone.preserved,{worktree:false,branch:false})
+  assert.match(gone.next,/worktree and branch were removed/)
+  assert.doesNotMatch(JSON.stringify(gone),/preserved (worktree|diff)/)
+  const fresh = await call(['diagnose',(await call([...submit,'--prepare'])).id])
+  assert.deepEqual(fresh.preserved,{worktree:null,branch:false})
+  assert.equal(fresh.state,'pending')
+  assert.match(fresh.next,/saved plan/)
+})
