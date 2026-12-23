@@ -1229,6 +1229,8 @@ test('a worker keeps its edit tools and a read-only Claude has none',()=>{
   const tools = readOnly=>{ const args = worker({provider:'claude',model:'m',readOnly})[1]; return args[args.indexOf('--tools')+1] }
   assert.equal(tools(false),'Read,Glob,Grep,Edit,Write')
   assert.equal(tools(true),'Read,Glob,Grep')
+  for (const readOnly of [false,true]) assert.deepEqual(worker({provider:'claude',model:'m',readOnly})[2],
+    {CLAUDE_CODE_DISABLE_CLAUDE_MDS:'1',CLAUDE_CODE_DISABLE_AUTO_MEMORY:'1'})
 })
 
 const claudeReply = (result,extra = {})=>JSON.stringify({type:'result',result,is_error:false,num_turns:3,

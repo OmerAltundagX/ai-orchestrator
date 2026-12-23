@@ -92,6 +92,10 @@ const claudeSystem = readOnly => readOnly
   ? 'You review and plan work in a Godot 4 project. Follow the user message exactly. Use the read tools only when the given text is not enough. Return only the JSON it asks for.'
   : 'You are a coding worker in a Godot 4 project. Follow the user message exactly and match the style of the existing code. Read a file before editing it. Read all files you need in one step, make all edits in one step, and do not read a file again after editing it. Return only the JSON the user message asks for.'
 
+// In a known project Claude Code adds CLAUDE.md and the person's private memory notes to every turn.
+// The prompts already carry the project rules, and the notes are not meant for workers.
+const claudeEnv = {CLAUDE_CODE_DISABLE_CLAUDE_MDS:'1', CLAUDE_CODE_DISABLE_AUTO_MEMORY:'1'}
+
 export function worker({provider, model, readOnly = false}) {
   if (provider === 'claude') return [
     win ? join(env.USERPROFILE,'.local','bin','claude.exe') : 'claude',
@@ -100,7 +104,7 @@ export function worker({provider, model, readOnly = false}) {
       '--strict-mcp-config','--disable-slash-commands','--setting-sources','project,local',
       '--tools',readOnly ? 'Read,Glob,Grep' : 'Read,Glob,Grep,Edit,Write',
       '--disallowed-tools',...(readOnly ? ['Edit','Write'] : []),'Bash','WebFetch','WebSearch','Agent','Task','NotebookEdit',
-      'Edit(tools/ai-orchestrator/**)','Write(tools/ai-orchestrator/**)']]
+      'Edit(tools/ai-orchestrator/**)','Write(tools/ai-orchestrator/**)'], claudeEnv]
   // codex exec (0.179) does not inherit the top-level -a: without its own approval_policy the thread
   // asks a human, and exec rejects every such request, so even reading AGENTS.md fails. "never"
   // runs commands inside the sandbox and refuses escalation; auto_review would let a model approve it.
