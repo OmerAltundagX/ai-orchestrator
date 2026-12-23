@@ -1,170 +1,103 @@
-# AI task orchestrator for Godot projects
+# AI orchestrator for Godot projects
 
-A local manager that plans, delegates, validates and checkpoints AI work in any Godot 4 project that uses GUT. Nothing in the tool names a particular game. Each project is registered once, and its worktrees are linked to that project's repository. Keep the `local` folder with this tool.
+[![Tests](https://github.com/OmerAltundagX/ai-orchestrator/actions/workflows/test.yml/badge.svg)](https://github.com/OmerAltundagX/ai-orchestrator/actions/workflows/test.yml)
 
-Run from the standalone orchestrator folder in PowerShell with Node 24.12 or later 24.x, Git for Windows, and the Godot console executable. Git LFS is needed only for repositories whose `.gitattributes` use it. There are no npm dependencies. Set a Git author name and email for local checkpoints.
+Give it a goal in one sentence. A manager model splits it into small tasks, cheaper Codex and Claude models do the work, and every change is tested in Godot before it is committed to a separate local branch. It uses the Codex and Claude subscriptions you already have, not API keys, and works with any Godot 4 project that uses [GUT](https://github.com/bitwes/Gut).
 
-## Projects
+## How it works
 
-Register projects in `local/projects.json`. A legacy `local/project.json` (`{"root": ...}`) is still read as a single project named `default`.
+1. **Plan.** The manager returns a list of tasks with exact files, tests and a proposed model for each.
+2. **Work.** One worker at a time edits only the files its task names. Simple tasks go to the cheapest model.
+3. **Check.** The orchestrator checks the scope, imports the project in Godot and runs the task's GUT tests.
+4. **Review.** The manager reads the diff. A real defect goes back to the worker once for correction.
+5. **Commit.** Accepted work is committed to an `ai-goal/<queue-id>` branch. Your own branch is never changed, merged or pushed.
+
+The models only write text and scoped edits. The orchestrator itself runs Git, Godot and the tests.
+
+## Requirements
+
+- Windows with PowerShell, Node 24.12 or later 24.x, and Git for Windows
+- The Godot 4 console executable, and a Git repository for your game with GUT in `addons/gut`
+- The Codex CLI, signed in with a subscription, for planning and review
+- Optional: the Claude CLI, signed in with a subscription, as a second source of workers
+
+There are no npm dependencies.
+
+## Quick start
+
+**1. Get the tool and create its local settings.** `local` is ignored by Git and stays on your computer.
+
+```powershell
+git clone https://github.com/OmerAltundagX/ai-orchestrator.git
+cd ai-orchestrator
+New-Item -ItemType Directory -Force local | Out-Null
+Copy-Item config.example.json local/config.json
+```
+
+**2. Register your game** in a new file, `local/projects.json`:
 
 ```json
 {
   "default": "my-game",
   "projects": {
-    "my-game": {"root": "C:/Projects/my-game"},
-    "other-game": {
-      "root": "D:/Work/other-game",
-      "editableDirs": ["src", "test", "docs"],
-      "sensitive": ["^src/net/"],
-      "gutScript": "addons/gut/gut_cmdln.gd",
-      "gutDirs": ["res://test"],
-      "visual": "tools/visual_check.sh"
-    }
+    "my-game": {"root": "C:/Projects/my-game"}
   }
 }
 ```
 
-Every setting except `root` is optional:
+**3. Fill in `local/config.json`.** Set `godot` to the full path of the Godot console executable. For each provider you use:
 
-| Setting | Default |
+- List the model IDs its CLI offers in `available`, then assign them to `economic`, `standard` and `powerful`.
+- For Codex, also set `manager.primary` to a strong model.
+- Turn off paid overage in your account. Only then set `subscriptionVerified` to `true` and `paidOverageEnabled` to `false`.
+
+A provider you do not use can stay as it is.
+
+**4. Check the setup.** These commands use no AI quota.
+
+```powershell
+node cli.mjs projects
+node cli.mjs health
+```
+
+**5. Run your first goal.** Commit your own changes first, because planning needs a clean checkout.
+
+```powershell
+# Plan only, then read the tasks it saved
+node cli.mjs manage 'Add a regression test for the time rules' --prepare
+
+# Run the plan, using the "id" from the output
+node cli.mjs resume <queue-id> --execute
+```
+
+The report names the branch and worktree. Review them and merge yourself when you are happy.
+
+## Common commands
+
+| Command | What it does |
 | --- | --- |
-| `editableDirs` | Any top-level folder except `addons`, `assets`, `tools`, build, export, platform and dot folders, which are never editable. With a list, root-level files are limited to `README.md`. |
-| `sensitive` | Generic Godot hot spots always make a task high risk: autoloads, `.tscn` scenes, saves, settings, config, controls, bindings, input maps and localization. These regular expressions add project-specific ones. |
-| `gutScript` | `addons/gut/gut_cmdln.gd`. |
-| `gutDirs` | The project's `.gutconfig.json`. |
-| `visual` | None. The `visual` command is then unavailable. |
+| `manage '<goal>'` | Preview. Add `--prepare` to plan, or `--execute` to plan and run. |
+| `resume <queue-id>` | Show a saved plan. Add `--execute` to run or continue it. |
+| `diagnose <queue-id>` | Explain why a queue stopped and what to inspect. |
+| `health` | Check the project, tools and settings. |
+| `quota`, `workers`, `history` | Show estimated use, worker status and past results. |
+| `gut <test> --execute` | Run one GUT test script without AI. |
 
-Workers may edit `.gd`, `.gd.uid`, `.tscn`, `.md`, `.json`, `.csv` and `.txt` files inside the editable scope, never `project.godot`, AGENTS.md or CLAUDE.md. Choose a project with `--project NAME` on `goal`, `manage`, `submit`, `task`, `health`, `gut`, `import` and `visual`. Without it the default project is used. A saved queue records its project and always resumes there. `quota`, `history` and `workers` cover all projects, because subscriptions are shared. `node $cli projects` lists the registered projects and whether each has `project.godot`, GUT, `.gutconfig.json`, Git, AGENTS.md and CLAUDE.md.
+Run each as `node cli.mjs <command>`. Add `--project NAME` to `manage`, `health` or `gut` to use a project other than the default.
 
-The Godot console path is machine-wide: `"godot"` in `local/config.json`, or the `GODOT` environment variable, which takes precedence.
+## Limits and safety
 
-```powershell
-$dir = $PWD.Path
-$cli = "$dir/cli.mjs"
-if (!(Test-Path "$dir/local/config.json")) {
-    New-Item -ItemType Directory -Force "$dir/local" | Out-Null
-    Copy-Item "$dir/config.example.json" "$dir/local/config.json"
-}
-node --test "$dir/cli.test.mjs"
-node $cli projects
-```
+- Task, worker and manager budgets cap every run. Change them with `--max-tasks`, `--max-attempts` and `--max-manager-calls`.
+- Workers cannot edit `addons`, `assets`, `project.godot` or agent instructions. Deleting, publishing, installing and merging stay manual.
+- The manager can approve high-risk tasks. Any it does not approve wait for you.
+- Usage figures are estimates. The tool cannot read your real subscription limits.
+- Task text and file excerpts are sent to the AI providers. Files that look like they hold secrets are left out, but keep secrets out of goals and tracked files.
 
-## Subscription configuration
+## More
 
-In each provider's interactive CLI, verify subscription sign-in, disable paid overage, and check the selectable model IDs. Put the exact IDs or aliases in `available`. In `codex.goalPlanner`, set `economic` to the verified **GPT-6 Luna** ID and `powerful` to the verified **GPT-6.2 Sol** ID. Leave the powerful entry null if unavailable. Planner selection stays on Codex. Luna is always attempted first. Sol is used once only if Luna asks for deeper reasoning (`needs-escalation`, reason `complexity`) or produces a structurally unusable plan. If Luna reports `needs-context` (the goal names no findable file or area), planning stops with a message saying what to name, because a stronger model cannot supply missing information and Sol is not launched. A CLI failure or a manual-only response stops planning.
-
-Assign the verified worker models to each provider's `economic`, `standard`, and `powerful` tiers. Null disables a tier. Set `subscriptionVerified` to true and `paidOverageEnabled` to false only after verifying the account. `remainingPercent` is a manual estimate, with zero pausing a provider and null using neutral weight. Workers are selected per task from eligible subscriptions using recent estimated workload and remaining quota. Each planner launch counts against Codex in the same rolling 40-attempt scheduling window. The estimates are 1, 3, or 8 units and do not measure tokens or billing.
-
-The runner rejects billing and routing environment overrides for the affected provider. It uses the native CLIs with a limited environment and approval rules. Codex ignores user configuration, runs with no interactive escalation or subagents, and uses read-only planning and workspace-write editing. `codex exec` does not inherit the top-level `-a never`, so the runner also passes `-c approval_policy="never"` after `exec`. Without it the thread waits for a human approval that `exec` rejects at once, and even reading AGENTS.md fails on Windows. Commands run inside the sandbox and escalation is refused. `approvals_reviewer="auto_review"` is deliberately not used. On Windows the runner also passes `-c windows.sandbox="elevated"`, because `--ignore-user-config` drops the `[windows]` table, and without a Windows sandbox every command is `blocked by policy`. The elevated sandbox must already be set up once through the Codex app or an interactive Codex session. Claude is restricted to read and edit tools with strict MCP settings and no shell. Project Codex config and MCP config files cause AI launches to stop. Subscription verification is a manual snapshot. Refresh it after account, model, or CLI changes.
-
-## Minimising subscription use
-
-- **Planner context.** Before launching the planner, `context.mjs` picks up to 6 tracked files (4 KB each, 20 KB total) whose paths the goal names or whose file names match its keywords, ordered deterministically, and puts excerpts in the prompt as untrusted data. Only `git ls-files` paths are considered, so untracked and ignored files never appear. Excluded: unsafe paths (absolute, `..`, backslashes, drive letters, dot-segments, Windows device names), `assets/`, `addons/`, `.vendor/`, `.godot/`, `test_frames/`, `.test-output/`, `tools/ai-orchestrator/`, `.env*`, key and credential-like names, `*.import`, `*.tres`, `*.uid`, symlinks, binary files, files over 1 MiB and any file whose text looks like a key or password. Progress output lists the chosen paths and sizes, never their text.
-- **Worker model tier.** `modelLevel` (plan.mjs) uses only the task text and its scope. A small scope (one or two files, a short instruction with a docs, comment, text, assertion, test or single-function cue, or only tests and docs files) takes the economic tier. Broad words (all, every, across, rewrite) take standard. Complexity keywords (refactor, save, security, ...) take powerful. Text length alone never escalates. This is independent of risk: risk and approval come only from `classify` and the plan validator, so a small code fix can be economic and still `high`.
-- **Failure reasons.** A failed planner or worker is reported as `quota`, `auth`, `context-limit`, `model`, `timeout`, `launch` or `worker-failed`, with a one-line hint, the exit code and a sanitized stderr tail of at most 200 characters (`failure.mjs`). Nothing retries or escalates automatically.
-
-## Plan, review, and execute
-
-```powershell
-# Offline dry run shows the planner route and budgets.
-node $cli goal 'Fix the spelling typo in the project README'
-
-# Explicitly run the read-only subscription planner and save a queue for review.
-node $cli goal 'Add a focused regression test for an existing time rule' --prepare --max-tasks 3 --max-attempts 4
-
-# Copy the queue ID from the JSON result.
-$id = '<queue-id>'
-node $cli resume $id
-node $cli resume $id --execute
-
-# Approve exactly the next high-risk task after reviewing its saved scope.
-node $cli resume $id --execute --approve-task '<task-id>'
-
-# Plan and immediately run eligible work.
-node $cli goal 'Fix the spelling typo in the project README' --execute
-```
-
-`--prepare` runs the planner, uses subscription capacity, and writes an ignored local queue. Both planning modes that contact Codex require a clean source checkout. The bare `goal` command launches no processes. `task` remains available as a worker-model preview. Use `goal` for AI execution.
-
-Plans have exact file paths, scoped change limits, task IDs, dependencies, a risk level, and up to three targeted GUT selectors per task. The validator orders prerequisites first and rejects cycles, missing dependencies, unsafe paths, unexpected fields, and out-of-budget plans. Routine tasks and low-risk edits run with `--execute`. Uncertain scope, sensitive paths, and model-declared high risk pause for approval. Deletion, publication, Git integration, dependencies, and major architectural changes stay manual. The autonomous allowlist covers the project's editable text sources (see Projects). It excludes assets, addons, tools, project settings, and agent instructions.
-
-A goal defaults to six planned tasks and eight worker or validation-only attempts. The respective maxima are 16 and 32. Planning is independently capped at two launches. Each admitted attempt is written before work starts. Progress events go to stderr and the final structured report goes to stdout. An approval pause, failed run, or exhausted budget exits nonzero.
-
-## Manager loop (Astra)
-
-`manage` puts a Codex manager model at the head of the team. Set `codex.manager.primary` to the verified **GPT-6.3 Astra** ID and `codex.manager.fallback` to **GPT-6.2 Sol** (either may be null). The fallback runs only when the primary reports a quota or model failure. Worker pause markers do not affect the manager. Billing overrides, an unverified Codex account and a zero quota snapshot do.
-
-```powershell
-node $cli manage 'Add a focused regression test for an existing time rule'            # offline preview
-node $cli manage 'Add a focused regression test for an existing time rule' --prepare  # manager plans and routes; review the queue
-node $cli resume $id --execute                                                         # continue a managed queue
-node $cli manage '<goal>' --execute --max-manager-calls 8                              # plan and run immediately
-```
-
-The manager is called read-only and returns JSON only. It receives the pre-collected context, AGENTS.md and CLAUDE.md in the prompt, so it never depends on shell reads. The orchestrator runs every command.
-
-- **Plan.** One call returns the tasks (validated by `validatePlan` exactly as before), a proposed `provider` and `tier` per task, and approvals for high-risk tasks with a one-line reason.
-- **Routing.** `routeTask` (plan.mjs) treats a proposal as advice. A tier above the rule estimate (`modelLevel`) needs a one-sentence reason from the manager and is capped one level above it (`tier-capped`). Without a reason the estimate applies (`tier-unjustified`), so simple tasks go to economic models. An ineligible provider falls back to the scheduler. A provider more than 16 rolling units ahead of the other is swapped for the other when it can serve the tier. Each run records the proposal and any adjustment under `route`.
-- **Approval.** A high-risk task runs when the manager approved it (`approvedBy: "manager"`) or a human passes `--approve-task`. Approval never lowers risk or widens scope. Destructive, publishing, dependency and Git integration work is rejected by `requireManual` before any model sees it, and merging stays manual.
-- **Review.** After scope checks, automatic review, import and targeted GUT pass, the manager reviews the bounded diff (24 KB, withheld if it looks like a secret) and the worker summary as untrusted data. It rejects only real defects; minor gaps are accepted and named in the reason. `accept` checkpoints.
-- **Correction.** In a managed queue, a manager rejection, a failed targeted GUT run or Godot import errors give the worker one correction round per task. The worker gets the reason, repairs its own edits in the same scope, and runs one tier higher where the cap allows it. Everything is then validated and reviewed again. It uses one worker attempt and up to one more manager review, within the same budgets, and is recorded under `correction`. A second failure, an unchanged result or an exhausted budget blocks the queue and keeps the worktree. `diagnose` reports `stage: manager` for a rejection. Scope violations, timeouts, automatic review findings and unexpected Git changes are never corrected automatically.
-- **Budget.** Each manager launch counts as 8 Codex units in the 40-attempt window and against `--max-manager-calls` (default max tasks + 4, at most 40). A task with files does not start unless one review call remains.
-
-## Offline monitoring
-
-These commands return JSON, reject execution flags, leave queues and locks intact and never start an AI CLI or Godot.
-
-| Command | Report |
-| --- | --- |
-| `node $cli health` | Checks the selected project: Git status, Git LFS (only when used), lock, CLI overrides, `project.godot`, the Godot console, GUT, the visual script and Git Bash (only when configured), worker CLIs and scheduling. Exit 1 means attention is needed. A dirty checkout prevents new queues. |
-| `node $cli projects` | Registered projects, the default, and what each one provides. |
-| `node $cli quota` | Shows manual remaining percentages, provider blockers, configured worker tiers, worker and planner counts, estimated units and current routing by tier. |
-| `node $cli diagnose $id` | Validates a saved queue and reports its state, available failure evidence and next inspection step. `preserved` says whether the queue's worktree (`null` if it was never created) and branch still exist, and the advice follows it after cleanup. Reading a report never retries work. |
-| `node $cli history` | Task outcomes, attempts newest first and model performance by provider and category. |
-| `node $cli workers` | CLI dashboard with provider blockers, current tier routes, outstanding tasks, ten recent attempts and performance. |
-
-Performance counts completed attempts divided by all finished worker attempts, including failures and blocks. Duration includes review, validation and checkpoint time. Validation-only runs, unfinished attempts and legacy attempts without model records do not affect rates. Inspect sample sizes and skipped queues. A recorded running state does not prove a live process.
-
-`workerAttempts` counts scheduling records written before launch. Compare `workerResult` and `exitCode` with `responseStatus` (verified reply format) and `status` (overall task outcome). A successful process can still yield a blocked task. Older single-attempt queues with worker evidence are matched by exact queue ID to one unique assignment in the rolling window. These rows are marked `matched-history`. Missing response and duration fields remain unknown. None of these fields measure live subscription usage.
-
-### Worker controls
-
-Preview `node $cli pause-worker claude` or `node $cli enable-worker codex` with either provider. Append `--execute` to apply under the repository lock. Empty ignored directories named `local/paused-<provider>` exclude future worker assignments without editing subscriptions or planner settings. Enabling only clears that pause. No running process is interrupted or queued work restarted.
-
-### Automatic review
-
-After scope checks and before validation, the runner inspects tracked diff additions and entire new files. Empty or binary content, invalid JSON, conflict markers, GDScript breakpoints and unreadable diffs block checkpoints. Debug prints are warnings. Queue previews include line counts and up to 50 findings without source snippets. Import and GUT must preserve reviewed content. Review the actual diff for intent and correctness separately.
-
-Quota uses the same last 40 AI attempts as scheduling. Null means unknown and zero pauses a provider. Interactive manager usage belongs to Codex and is outside the CLI estimate. Never subtract units from percentages. Routing reflects local configuration, not live authentication or installation checks. A missing historical import scan cannot establish whether Godot emitted errors.
-
-## Direct plans
-
-Use `node $cli submit <lowercase-uuid>` to preview a validated plan from ignored `local/plans/<lowercase-uuid>.json` (regular file up to 128 KiB, UTF-8, single top-level `tasks` array per goal-plan.mjs). Add `--prepare` to save a new queue for resume or `--execute` to run immediately. Both reuse goal budgets and execution controls and skip all planner calls. Each submission creates a fresh queue. Resume using the returned queue ID.
-
-## Validation and recovery
-
-On the first import in a queue, Godot may load resources named in project settings, such as a custom cursor, theme or font, before their imported cache exists. Only a complete, zero-exit scan in which some file under `res://.godot/imported/` is missing, and every error is one of Godot's generic missing-cache, failed-resource, missing `ext_resource` or custom-theme messages, permits one additional import. The first scan is recorded under `initialImport`. The final scan must be clean. Other failures block immediately. This does not resume blocked queues.
-
-Orchestrated GUT runs call Godot directly (`--headless --path . -s res://<gutScript> -gdisable_colors -gexit`). No project test wrapper is needed. Standard output and standard error are read as one log, like a `2>&1` wrapper. The tool keeps numbered script-load errors and everything from the GUT run summary on, and saves the raw log to `local/logs/<queue-id>/<task>-<selector>-<attempt>.log`. After the tests, `finish_audio.gd` stops every audio player still in the scene tree and pauses the processing of autoloads that own one, so the audio mixer can release playbacks in any project. Test assertions and error checks remain active. Every orchestrated run passes `-gfailure_error_types=engine,gut,push_error`, so no `.gutconfig.json` can relax GUT's error tracking: an unexpected engine, GUT or `push_error` error fails its test, while errors a test asserts with `assert_push_error` are handled by GUT. The only error marker tolerated in that output is Godot's shutdown report `ERROR: N resources still in use at exit (run with --verbose for details).` after the GUT summary. It is counted as `exitLeaks` in the test record. Any other marker, before or after the summary or on stderr, still blocks the checkpoint.
-
-The first executing task creates a local `ai-goal/<queue-id>` branch and a worktree under `local/worktrees`. Hooks are redirected to an empty directory and inherited `GIT_*` variables are dropped; tests use a mock Git on a path with spaces. For repositories using Git LFS, checkout uses the existing local cache (`GIT_LFS_SKIP_SMUDGE=1` on creation, then offline `git lfs checkout`). Make sure the required assets are already in the cache. Workers run one at a time. The manager checks branch, commit, index, and worktree scope, imports the project with Godot CLI for targeted GUT work, and runs GUT with `-gselect=test_name`. Each selected run needs a zero exit code and a positive, passing test count. Documentation-only edits can checkpoint after Git checks. Game edits and validation-only tasks require targeted GUT results. Review visual changes manually with the project's visual check, if configured, and run broader validation separately before integrating.
-
-Validated edits receive scoped local commits. The controller creates only the goal branch and does not merge or push. To inspect the result, use the paths reported in the JSON.
-
-```powershell
-git log --oneline "ai-goal/$id"
-git -C "$dir/local/worktrees/$id" status --short
-node $cli import --execute
-node $cli gut test_time --execute
-node $cli visual 30 --execute --approve
-```
-
-Queues live in ignored `local/queues`. Treat them as private. They contain task instructions, scopes, bounded redacted worker summaries, validation exit codes and counts, and checkpoint IDs. Dependent tasks receive only their direct prerequisites' sanitized summaries and structured results. Worker text is untrusted and cannot change the queue, choose a command, or approve a task. Redaction is pattern-based. Keep secrets out of goals and tasks.
-
-A clean worker failure can be retried by resuming while budget remains. A timeout, interrupted attempt, unexpected change, failed validation (after the one correction round in a managed queue), or failed checkpoint blocks further automation and preserves the worktree for review. Check for surviving processes and partial edits before manually clearing a stale empty `local/lock`. Start a new goal after resolving a blocked queue. Leave branch and worktree cleanup to the operator.
-
-The lock is shared by all projects, so one orchestrated job runs at a time. Git checks detect visible worktree and index changes. The CLIs and trusted local tools still share the machine and Git repository. Git cannot audit external side effects or contents beneath allowed generated directories. Local checkpoints indicate the recorded targeted checks passed. Broader regressions, visual quality, and live subscription behavior require separate verification.
+- [Reference](docs/REFERENCE.md): every setting, command, validation rule and recovery step
+- [MANAGER.md](MANAGER.md): guide for an interactive AI manager session
+- Tests: `node --test cli.test.mjs`. They need no Godot and no AI quota.
 
 ## License
 
