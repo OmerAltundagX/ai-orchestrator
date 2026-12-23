@@ -1,20 +1,117 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
-// Short text for people. Scripts and agents keep getting the full JSON report.
-const number = value => value.toLocaleString('en-US')
+// Short text for people, in English or Turkish ("language" in local/config.json). Scripts and
+// agents keep getting the full JSON report. Text written by the models is shown as it came.
 const plural = (count, word) => `${count} ${word}${count === 1 ? '' : 's'}`
+const resume = id => `node cli.mjs resume ${id} --execute`
 
-const next = {
-  success:() => 'Review the branch, then merge it yourself.',
-  partial:() => 'Review the branch and the set-aside changes. Plan a new goal for what is missing.',
-  prepared:id => `Review the tasks above, then run: node cli.mjs resume ${id} --execute`,
-  pending:id => `Run it: node cli.mjs resume ${id} --execute`,
-  approval:(id, stop) => `Review task ${stop.task}. To approve it: node cli.mjs resume ${id} --execute --approve-task ${stop.task}`,
-  retry:id => `The worker could not run. When that is fixed: node cli.mjs resume ${id} --execute`,
-  scheduling:id => `No worker is available. Check node cli.mjs quota, then: node cli.mjs resume ${id} --execute`,
-  budget:id => `A budget is used up. See node cli.mjs diagnose ${id}`,
-  'final-check':id => `The final check was interrupted. Repeat it: node cli.mjs resume ${id} --execute`
+const languages = {
+  en: {
+    locale:'en-US',
+    kind:{success:'SUCCESS', partial:'PARTIAL', prepared:'PREPARED', pending:'PENDING', approval:'APPROVAL', retry:'RETRY',
+      scheduling:'SCHEDULING', budget:'BUDGET', blocked:'BLOCKED', interrupted:'INTERRUPTED', 'final-check':'FINAL-CHECK'},
+    label:{done:'done', aside:'set aside', skipped:'skipped', pending:'pending', blocked:'blocked', failed:'failed', running:'running'},
+    title:(done, all, project) => `${done} of ${plural(all, 'task')} done${project ? ` in ${project}` : ''}`,
+    passed:count => `${plural(count, 'test')} passed`, corrected:'corrected once', tookOver:from => `took over from ${from}`,
+    needs:id => `needs ${id}`, testsOnly:'tests only', approved:'high risk, approved by the manager', unapproved:'high risk, needs your approval',
+    saved:path => `Changes saved in ${path}`,
+    finalCheck:'Final check passed: earlier tests still pass on the last commit.',
+    tokens:(input, cached, output, calls) => `Tokens: ${input} in (${cached} cached), ${output} out, ${plural(calls, 'AI call')}`,
+    budget:(used, max) => `Budget: ${used} of ${max} attempts`, managerBudget:(used, max) => `, ${used} of ${max} manager calls`,
+    branch:'Branch', changes:'Changes', next:'Next',
+    message:text => text,
+    steps:{
+      success:() => 'Review the branch, then merge it yourself.',
+      partial:() => 'Review the branch and the set-aside changes. Plan a new goal for what is missing.',
+      prepared:id => `Review the tasks above, then run: ${resume(id)}`,
+      pending:id => `Run it: ${resume(id)}`,
+      approval:(id, stop) => `Review task ${stop.task}. To approve it: ${resume(id)} --approve-task ${stop.task}`,
+      retry:id => `The worker could not run. When that is fixed: ${resume(id)}`,
+      scheduling:id => `No worker is available. Check node cli.mjs quota, then: ${resume(id)}`,
+      budget:id => `A budget is used up. See node cli.mjs diagnose ${id}`,
+      'final-check':id => `The final check was interrupted. Repeat it: ${resume(id)}`,
+      other:id => `See node cli.mjs diagnose ${id}`
+    },
+    progress:{
+      planning:e => `Planning with ${e.model}`,
+      manager:e => `${e.purpose === 'plan' ? 'Planning' : 'Reviewing'} with ${e.model}`,
+      'manager-failed':e => `${e.model} could not run (${e.reason})`,
+      planned:e => `Planned ${plural(e.tasks, 'task')}, queue ${e.id}`,
+      running:e => `${e.task}: working${e.model ? ` with ${e.model}` : ''}`,
+      correction:e => `${e.task}: correcting with ${e.model}. ${e.reason}`,
+      failover:e => `${e.task}: ${e.from} could not run (${e.reason}), continuing with ${e.model}`,
+      'set-aside':e => `${e.task}: set aside. ${e.reason}`,
+      done:e => `${e.task}: done`
+    }
+  },
+  tr: {
+    locale:'tr-TR',
+    kind:{success:'TAMAMLANDI', partial:'KISMEN TAMAMLANDI', prepared:'PLAN HAZIR', pending:'BEKLİYOR', approval:'ONAYIN GEREKİYOR',
+      retry:'İŞÇİ ÇALIŞAMADI', scheduling:'UYGUN İŞÇİ YOK', budget:'SINIRA ULAŞILDI', blocked:'DURDU', interrupted:'YARIDA KESİLDİ',
+      'final-check':'SON KONTROL YARIDA KALDI'},
+    label:{done:'bitti', aside:'ayrıldı', skipped:'atlandı', pending:'bekliyor', blocked:'takıldı', failed:'olmadı', running:'yarım'},
+    title:(done, all, project) => `${done}/${all} görev bitti${project ? ` (proje: ${project})` : ''}`,
+    passed:count => `${count} test geçti`, corrected:'bir kez düzeltildi', tookOver:from => `${from} çalışamayınca devraldı`,
+    needs:id => `önce şu görev bitmeli: ${id}`, testsOnly:'yalnızca test', approved:'yüksek riskli, yönetici onayladı', unapproved:'yüksek riskli, onayın gerekiyor',
+    saved:path => `Değişiklikler burada saklandı: ${path}`,
+    finalCheck:'Son kontrol geçti: önceki testler son halde de geçiyor.',
+    tokens:(input, cached, output, calls) => `Token: ${input} giriş (${cached} önbellekten), ${output} çıkış, ${calls} AI çağrısı`,
+    budget:(used, max) => `Kullanım: ${used}/${max} deneme`, managerBudget:(used, max) => `, ${used}/${max} yönetici çağrısı`,
+    branch:'Dal', changes:'Değişiklikleri gör', next:'Sırada',
+    message:text => turkishMessages.reduce((out, [from, to]) => out.replace(from, () => to), text),
+    steps:{
+      success:() => 'Dalı incele, sonra kendin birleştir.',
+      partial:() => 'Dalı ve ayrılan değişiklikleri incele. Eksik kalan için yeni bir hedef ver.',
+      prepared:id => `Yukarıdaki görevleri incele, sonra çalıştır: ${resume(id)}`,
+      pending:id => `Çalıştır: ${resume(id)}`,
+      approval:(id, stop) => `Şu görevi incele: ${stop.task}. Onaylamak için: ${resume(id)} --approve-task ${stop.task}`,
+      retry:id => `İşçi çalışamadı. Sorun giderilince: ${resume(id)}`,
+      scheduling:id => `Uygun işçi yok. Önce bak: node cli.mjs quota. Sonra: ${resume(id)}`,
+      budget:id => `İzin verilen sınır doldu. Ayrıntı: node cli.mjs diagnose ${id}`,
+      'final-check':id => `Son kontrol yarıda kaldı. Tekrarla: ${resume(id)}`,
+      other:id => `Ayrıntı: node cli.mjs diagnose ${id}`
+    },
+    progress:{
+      planning:e => `Planlanıyor (${e.model})`,
+      manager:e => `${e.purpose === 'plan' ? 'Planlanıyor' : 'İnceleniyor'} (${e.model})`,
+      'manager-failed':e => `${e.model} çalışamadı (${e.reason})`,
+      planned:e => `${e.tasks} görev planlandı, iş kimliği: ${e.id}`,
+      running:e => `${e.task}: çalışılıyor${e.model ? ` (${e.model})` : ''}`,
+      correction:e => `${e.task}: düzeltiliyor (${e.model}). ${e.reason}`,
+      failover:e => `${e.task}: ${e.from} çalışamadı (${e.reason}), ${e.model} devam ediyor`,
+      'set-aside':e => `${e.task}: ayrıldı. ${e.reason}`,
+      done:e => `${e.task}: bitti`
+    }
+  }
+}
+
+// The orchestrator's own messages. Anything not listed stays in English.
+const turkishMessages = [
+  ['Manager rejected the change: ', 'Yönetici değişikliği reddetti: '],
+  ['The correction changed nothing.', 'Düzeltme hiçbir şeyi değiştirmedi.'],
+  ['Targeted GUT failed or ran without a verifiable passing summary', 'Testler geçmedi veya sonuçları doğrulanamadı'],
+  ['Godot import process failed', 'Godot içe aktarması çalışmadı'],
+  ['Godot import emitted errors', 'Godot içe aktarırken hata verdi'],
+  ['Automatic review blocked scoped edits', 'Otomatik kontrol değişikliği durdurdu'],
+  ['Worker produced no scoped edits', 'İşçi hiçbir dosyayı değiştirmedi'],
+  ['Worker did not complete', 'İşçi görevi tamamlayamadı'],
+  ['Worker reported incomplete work', 'İşçi görevin tamamlanmadığını bildirdi'],
+  ['Worker returned no verifiable completion status', 'İşçinin yanıtı okunamadı'],
+  ['Changed-file limit exceeded', 'İzin verilenden fazla dosya değişti'],
+  ['Unexpected Git change. Inspect the worktree manually.', 'Beklenmeyen bir dosya değişikliği var. Çalışma klasörünü kendin incele.'],
+  ['Manager call budget exhausted before review', 'İnceleme için yönetici çağrısı kalmadı'],
+  ['Manager call budget exhausted', 'Yönetici çağrısı sınırı doldu'],
+  ['Manager call failed: ', 'Yönetici çalışamadı: '],
+  ['Final check failed: ', 'Son kontrol geçmedi: '],
+  [' fails on the final commit', ' son halde geçmiyor']
+]
+
+const texts = language => Object.hasOwn(languages, language ?? '') ? languages[language] : languages.en
+
+export function readLanguage(local) {
+  try { return JSON.parse(readFileSync(join(local, 'config.json'), 'utf8').replace(/^\uFEFF/, '')).language ?? 'en' }
+  catch { return 'en' }
 }
 
 function state(report) {
@@ -27,10 +124,12 @@ export function isQueueReport(report) {
   return Boolean(report?.id && report.branch && Array.isArray(report.tasks))
 }
 
-export function summarize(report, rows = []) {
+export function summarize(report, rows = [], language = 'en') {
+  const t = texts(language)
+  const number = value => value.toLocaleString(t.locale)
   const kind = state(report)
   const done = report.tasks.filter(task => task.status === 'done')
-  const lines = [`${kind.toUpperCase()}: ${done.length} of ${plural(report.tasks.length, 'task')} done${report.project ? ` in ${report.project}` : ''}`, '']
+  const lines = [`${t.kind[kind] ?? kind}: ${t.title(done.length, report.tasks.length, report.project)}`, '']
   const aside = new Set()
   for (const task of report.tasks) {
     const blockedBy = task.dependsOn.find(dep => aside.has(dep))
@@ -41,33 +140,33 @@ export function summarize(report, rows = []) {
     if (task.status === 'done') {
       if (run?.model) facts.push(run.model)
       const tests = (task.tests ?? []).reduce((sum, test) => sum + test.count, 0)
-      if (tests) facts.push(`${plural(tests, 'test')} passed`)
-      if (task.correction) facts.push('corrected once')
-      if (task.failover) facts.push(`took over from ${task.failover.from}`)
-    } else if (task.aside) label = 'set aside'
-    else if (blockedBy) { label = 'skipped'; facts.push(`needs ${blockedBy}`) }
+      if (tests) facts.push(t.passed(tests))
+      if (task.correction) facts.push(t.corrected)
+      if (task.failover) facts.push(t.tookOver(task.failover.from))
+    } else if (task.aside) label = 'aside'
+    else if (blockedBy) { label = 'skipped'; facts.push(t.needs(blockedBy)) }
     else if (task.status === 'pending') {
-      facts.push(task.files.join(', ') || 'tests only')
-      if (task.risk === 'high') facts.push(task.managerApproval ? 'high risk, approved by the manager' : 'high risk, needs your approval')
+      facts.push(task.files.join(', ') || t.testsOnly)
+      if (task.risk === 'high') facts.push(task.managerApproval ? t.approved : t.unapproved)
     }
-    lines.push(`  ${label.padEnd(9)}  ${task.id}${facts.length ? `  (${facts.join('; ')})` : ''}`)
+    lines.push(`  ${(t.label[label] ?? label).padEnd(9)}  ${task.id}${facts.length ? `  (${facts.join('; ')})` : ''}`)
     const why = task.error ?? (report.stop?.task === task.id ? report.stop.message : undefined)
-    if (why && task.status !== 'done') lines.push(`             ${why}`)
-    if (task.aside) lines.push(`             Changes saved in local/${task.aside}`)
+    if (why && task.status !== 'done') lines.push(`             ${t.message(why)}`)
+    if (task.aside) lines.push(`             ${t.saved(`local/${task.aside}`)}`)
   }
   lines.push('')
-  if (report.stop?.message && !report.stop.task) lines.push(report.stop.message)
-  if (report.finalCheck?.result === 'success') lines.push('Final check passed: earlier tests still pass on the last commit.')
+  if (report.stop?.message && !report.stop.task) lines.push(t.message(report.stop.message))
+  if (report.finalCheck?.result === 'success') lines.push(t.finalCheck)
   const used = rows.filter(row => row.action === 'usage' && row.id === report.id)
   if (used.length) {
-    const sum = key => used.reduce((total, row) => total + (row[key] ?? 0), 0)
-    lines.push(`Tokens: ${number(sum('input'))} in (${number(sum('cached'))} cached), ${number(sum('output'))} out, ${plural(used.length, 'AI call')}`)
+    const sum = key => number(used.reduce((total, row) => total + (row[key] ?? 0), 0))
+    lines.push(t.tokens(sum('input'), sum('cached'), sum('output'), used.length))
   }
-  lines.push(`Budget: ${report.attempts} of ${report.maxAttempts} attempts` +
-    (report.manager ? `, ${report.manager.calls} of ${report.manager.maxCalls} manager calls` : ''))
-  if (done.length && report.worktree) lines.push(`Branch: ${report.branch}`,
-    `Changes: git -C "${report.worktree.replaceAll('\\', '/')}" diff ${report.base.slice(0, 12)} ${report.head.slice(0, 12)}`)
-  lines.push('', 'Next: ' + (next[kind]?.(report.id, report.stop) ?? `See node cli.mjs diagnose ${report.id}`))
+  lines.push(t.budget(report.attempts, report.maxAttempts) +
+    (report.manager ? t.managerBudget(report.manager.calls, report.manager.maxCalls) : ''))
+  if (done.length && report.worktree) lines.push(`${t.branch}: ${report.branch}`,
+    `${t.changes}: git -C "${report.worktree.replaceAll('\\', '/')}" diff ${report.base.slice(0, 12)} ${report.head.slice(0, 12)}`)
+  lines.push('', `${t.next}: ` + (t.steps[kind] ?? t.steps.other)(report.id, report.stop))
   return lines.join('\n')
 }
 
@@ -75,21 +174,14 @@ export function summaryFor(report, local) {
   let rows = []
   try { rows = readFileSync(join(local, 'history.jsonl'), 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)) }
   catch (error) { if (error.code !== 'ENOENT') throw error }
-  return summarize(report, rows)
+  return summarize(report, rows, readLanguage(local))
 }
 
 // One readable line per progress event; null for events that say nothing new to a person.
-export function progressLine(event) {
-  const by = event.model ? ` with ${event.model}` : ''
-  return ({
-    planning:() => `Planning${by}`,
-    manager:() => `${event.purpose === 'plan' ? 'Planning' : 'Reviewing'}${by}`,
-    'manager-failed':() => `${event.model} could not run (${event.reason})`,
-    planned:() => `Planned ${plural(event.tasks, 'task')}, queue ${event.id}`,
-    running:() => `${event.task}: working${by}`,
-    correction:() => `${event.task}: correcting${by}. ${event.reason}`,
-    failover:() => `${event.task}: ${event.from} could not run (${event.reason}), continuing${by}`,
-    'set-aside':() => `${event.task}: set aside. ${event.reason}`,
-    done:() => `${event.task}: done`
-  })[event.phase]?.() ?? null
+export function progressLine(event, language = 'en') {
+  const t = texts(language)
+  const shown = event.reason ? {...event, reason:t.message(event.reason)} : event
+  return t.progress[event.phase]?.(shown) ?? null
 }
+export const languageKeys = Object.fromEntries(Object.entries(languages).map(([name, t]) =>
+  [name, ['kind', 'label', 'steps', 'progress'].flatMap(group => Object.keys(t[group])).concat(Object.keys(t)).sort()]))

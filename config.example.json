@@ -1,4 +1,5 @@
 {
+  "language": "en",
   "timeoutSeconds": 900,
   "godot": null,
   "claude": {

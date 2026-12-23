@@ -9,7 +9,7 @@ import { gitCommand } from './worktree.mjs'
 import { health, quota, diagnose } from './monitor.mjs'
 import { history } from './history.mjs'
 import { describeProjects, directProject, loadProjects, selectProject, toolsFor } from './project.mjs'
-import { isQueueReport, progressLine, summaryFor } from './summary.mjs'
+import { isQueueReport, progressLine, readLanguage, summaryFor } from './summary.mjs'
 
 const home = join(import.meta.dirname, 'local')
 
@@ -111,7 +111,8 @@ if (import.meta.main) {
     // People at a terminal get text; pipes, scripts and --json get the full report.
     const argv = process.argv.slice(2).filter(arg => arg !== '--json')
     const readable = process.stdout.isTTY === true && argv.length === process.argv.length - 2
-    const progress = event => { const line = progressLine(event); if (line) console.error(line) }
+    const language = readLanguage(home)
+    const progress = event => { const line = progressLine(event, language); if (line) console.error(line) }
     const report = await main(argv, undefined, undefined, undefined, readable ? {progress} : {})
     if (report.action === 'summary') console.log(argv.length === process.argv.length - 2 ? report.text : JSON.stringify(report,null,2))
     else if (readable && isQueueReport(report)) console.log('\n' + summaryFor(report, home))

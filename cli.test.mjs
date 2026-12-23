@@ -7,7 +7,7 @@ import { PassThrough } from 'node:stream'
 import { main } from './cli.mjs'
 import { verifyImport, gutOutputErrors, embeddedFiles } from './goal.mjs'
 import { unwrap, runAi, measured } from './usage.mjs'
-import { isQueueReport, progressLine } from './summary.mjs'
+import { isQueueReport, languageKeys, progressLine } from './summary.mjs'
 import { plan, classify, modelLevel } from './plan.mjs'
 import { collectContext, contextBlock, contextPathOk, limits, goalTerms } from './context.mjs'
 import { failureReason } from './failure.mjs'
@@ -1046,6 +1046,23 @@ test('summary says what is done, set aside and skipped, with tokens and the next
   assert.ok(isQueueReport(result) && !isQueueReport({action:'quota'}))
   await assert.rejects(call(['summary']))
   await assert.rejects(call(['summary',result.id,'--execute']))
+})
+
+test('summary and progress can be Turkish, and an unknown language falls back to English',async t=>{
+  assert.deepEqual(languageKeys.tr,languageKeys.en)
+  const {call,local} = managedFixture(t)
+  const language = value=>writeFileSync(join(local,'config.json'),JSON.stringify({...managed,language:value}))
+  language('tr')
+  const tasks = [part('one','tests/test_time.gd'),part('two','tests/test_two.gd',['one']),part('three','tests/test_three.gd')]
+  const result = await call([...managerGoal,'--execute'],crew({tasks,review:id=>id!=='one'}))
+  const {text} = await call(['summary',result.id])
+  assert.match(text,/^KISMEN TAMAMLANDI: 1\/3 görev bitti/)
+  assert.match(text,/ayrıldı    one\n +Yönetici değişikliği reddetti: Wrong value in one\n/)
+  assert.match(text,/atlandı    two  \(önce şu görev bitmeli: one\)/)
+  assert.match(text,/Sırada: Dalı ve ayrılan/)
+  assert.equal(progressLine({phase:'set-aside',task:'one',reason:'Worker did not complete'},'tr'),'one: ayrıldı. İşçi görevi tamamlayamadı')
+  language('constructor')
+  assert.match((await call(['summary',result.id])).text,/^PARTIAL: 1 of 3/)
 })
 
 test('summary of a saved plan and of an approval pause gives the exact command',async t=>{

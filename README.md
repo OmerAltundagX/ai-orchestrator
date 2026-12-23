@@ -70,7 +70,7 @@ node cli.mjs manage 'Add a regression test for the time rules' --prepare
 node cli.mjs resume <queue-id> --execute
 ```
 
-It ends with a short summary: what is done, what was set aside, the tokens used and the command that shows the changes. Review them and merge yourself when you are happy. Add `--json` for the full report.
+It ends with a short summary: what is done, what was set aside, the tokens used and the command that shows the changes. Review them and merge yourself when you are happy. Add `--json` for the full report. For Turkish text, set `language` to `tr` in `local/config.json`.
 
 ## Common commands
 
