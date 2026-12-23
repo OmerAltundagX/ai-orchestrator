@@ -8,7 +8,7 @@ import { main } from './cli.mjs'
 import { verifyImport, gutOutputErrors, embeddedFiles } from './goal.mjs'
 import { unwrap, runAi, measured } from './usage.mjs'
 import { plan, classify, modelLevel } from './plan.mjs'
-import { collectContext, contextPathOk, limits, goalTerms } from './context.mjs'
+import { collectContext, contextBlock, contextPathOk, limits, goalTerms } from './context.mjs'
 import { failureReason } from './failure.mjs'
 import { validatePlan, allowedPath } from './goal-plan.mjs'
 import { sanitize } from './sanitize.mjs'
@@ -411,7 +411,7 @@ test('context honours file, byte and total limits deterministically',()=>{
   const first = collectContext('Improve the time note docs',tracked,'x',memory(files))
   const second = collectContext('Improve the time note docs',[...tracked].reverse(),'x',memory(files))
   assert.deepEqual(first.files.map(f=>f.path),second.files.map(f=>f.path))
-  assert.equal(first.files.length,limits.maxFiles)
+  assert.equal(first.files.length,Math.min(limits.maxFiles,Math.ceil(limits.maxTotalBytes/limits.maxFileBytes)))
   assert.ok(first.files.every(f=>f.bytes<=limits.maxFileBytes&&f.truncated&&f.text.endsWith('text')))
   assert.ok(first.totalBytes<=limits.maxTotalBytes)
   assert.equal(first.files[0].path,'docs/time_note_00.md')
@@ -419,6 +419,24 @@ test('context honours file, byte and total limits deterministically',()=>{
   assert.equal(named.files[0].path,'docs/time_note_17.md')
   assert.equal(collectContext('Fix something vague',tracked,'x',memory(files)).files.length,0)
   assert.ok(goalTerms('x '.repeat(5000)+'abcd efgh').words.length<=limits.maxGoalWords)
+})
+
+test('long files are cut to the parts that match the goal, and related tests are named',()=>{
+  const filler = Array.from({length:400},(_,i)=>'var filler_'+i+' := 0').join('\n')
+  const files = {
+    'scripts/fishing.gd':{text:'extends Node\n'+filler+'\nfunc season_of(fish: String) -> int:\n\treturn 1\n'+filler},
+    'data/fishing.json':{text:'{"a":"'+'x'.repeat(9000)+'"}'},
+    'tests/test_fishing.gd':{text:'extends GutTest\n'},'tests/test_other.gd':{text:'extends GutTest\n'}}
+  const context = collectContext('Check the fishing season rules',Object.keys(files),'x',memory(files))
+  assert.deepEqual(context.files.map(f=>f.path),['scripts/fishing.gd','tests/test_fishing.gd'])
+  const [script] = context.files
+  assert.ok(script.truncated && script.bytes <= limits.maxFileBytes)
+  assert.ok(script.text.startsWith('[...]') && script.text.endsWith('[...]'))
+  assert.ok(script.text.includes('func season_of(fish: String) -> int:\n\treturn 1'))
+  assert.equal(context.skipped['no-match'],1)
+  assert.deepEqual(context.tests,['tests/test_fishing.gd'])
+  const block = contextBlock(context)
+  assert.ok(block.includes('Existing related test files') && !block.includes('test_other'))
 })
 
 test('context excludes unsafe paths, secrets, vendor, generated and untracked files',()=>{
