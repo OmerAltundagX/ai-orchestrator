@@ -164,3 +164,7 @@ Queues live in ignored `local/queues`. Treat them as private. They contain task 
 A clean worker failure can be retried by resuming while budget remains. A timeout, interrupted attempt, unexpected change, failed validation, or failed checkpoint blocks further automation and preserves the worktree for review. Check for surviving processes and partial edits before manually clearing a stale empty `local/lock`. Start a new goal after resolving a blocked queue. Leave branch and worktree cleanup to the operator.
 
 The lock is shared by all projects, so one orchestrated job runs at a time. Git checks detect visible worktree and index changes. The CLIs and trusted local tools still share the machine and Git repository. Git cannot audit external side effects or contents beneath allowed generated directories. Local checkpoints indicate the recorded targeted checks passed. Broader regressions, visual quality, and live subscription behavior require separate verification.
+
+## License
+
+Released under the [MIT License](LICENSE).
