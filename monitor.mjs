@@ -151,13 +151,15 @@ function diagnoseQueue(report) {
   if (state === 'blocked') {
     const msg = report.stop.message ?? ''
     if (/^Manager rejected/.test(msg)) return {...output,stage:'manager',reason:'review-rejected',
-      decision:task?.managerReview?.reason,inspect:'Read the manager reason and the preserved diff before deciding on a new goal.'}
+      decision:task?.managerReview?.reason ?? task?.correction?.reason,inspect:'Read the manager reason and the preserved diff before deciding on a new goal.'}
     if (/^Manager /.test(msg)) return {...output,stage:'manager',reason:'manager-failed',
       inspect:'Check the manager model, quota snapshot and Codex sign-in.'}
     if (/^Worker /.test(msg)) return {...output,stage:'worker',reason:'incomplete-or-unverified',
       ...(task?.worker?.responseSample ? {responseSample:task.worker.responseSample} : {})}
     if (/^(Unexpected Git change|Changed-file limit|Validation changed)/.test(msg))
       return {...output,stage:'scope',reason:'unexpected-changes'}
+    if (/The correction changed nothing/.test(msg)) return {...output,stage:task?.correction?.source,reason:'correction-unchanged',
+      inspect:'Read the correction reason and the preserved diff before deciding on a new goal.'}
   }
   return output
 }

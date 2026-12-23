@@ -444,6 +444,9 @@ test('model tier follows scope; risk and approval stay independent',()=>{
   assert.equal(modelLevel('Fix typo in all docs everywhere',['docs/a.md']),1)
   assert.equal(modelLevel('Fix typos',['a.md','b.md','c.md']),1)
   assert.equal(modelLevel('Refactor the save system',['scripts/a.gd']),2)
+  assert.equal(modelLevel('Add a sell method',['scripts/shop.gd','tests/test_shop.gd']),0)
+  assert.equal(modelLevel('Pass item: String to the shop',['scripts/shop.gd']),1) // a type, not a text cue
+  assert.equal(modelLevel('Add a sell method',['scripts/a.gd','scripts/b.gd','scripts/c.gd']),1)
   const long = 'Fix a spelling typo in the README. '+'Keep the meaning and wording of every unrelated line exactly as it is. '.repeat(10)
   assert.ok(long.length>500)
   assert.equal(modelLevel(long.replace('every','the'),['README.md']),1)
@@ -805,7 +808,7 @@ test('manager plans, routes within caps, approves high risk and reviews before e
   const {call,git,local,base} = managedFixture(t)
   const calls = []
   const plan = {tasks:[doc,{...regression,risk:'high'}],
-    routes:{docs:{provider:'codex',tier:'powerful'},regression:{provider:'claude',tier:'economic'}},
+    routes:{docs:{provider:'codex',tier:'powerful',reason:'Subtle wording'},regression:{provider:'claude',tier:'economic'}},
     approvals:{regression:'Scoped test on an isolated branch',docs:'Not needed for low risk'}}
   const result = await call([...managerGoal,'--execute'],team({plan,calls}))
   assert.equal(result.result,'success',JSON.stringify(result.stop))
@@ -841,12 +844,83 @@ test('a manager rejection blocks the checkpoint and diagnose reports it',async t
   assert.equal(report.decision,'Changes meaning of the README')
 })
 
+// A worker whose README text differs on every attempt, and GUT/import results per call.
+function correcting({reviews = [], gut = [], imports = [], texts = ['first\n','second\n'], tasks = [doc], calls = []}) {
+  const base = team({plan:{tasks},calls,review:()=>reviews.shift() ?? {decision:'accept',reason:'Good'}})
+  return async (dir,command,seconds,prompt,detail)=>{
+    if (prompt && !isManager(prompt)) {
+      calls.push({purpose:'worker',model:modelOf(command),prompt})
+      writeFileSync(join(dir,tasks[0].files[0]),texts.shift())
+      Object.assign(detail,{exitCode:0,stdout:completed('Edited')})
+      return 'success'
+    }
+    const result = await base(dir,command,seconds,prompt,detail)
+    if (!prompt && command[1].includes('--import')) detail.godotImportScan.errors = imports.shift() ?? []
+    else if (!prompt && gut.length) { detail.stdout = gut.shift(); detail.exitCode = 1; return 'failed' }
+    return result
+  }
+}
+const reject = {decision:'reject',reason:'Keep the word original'}
+const failing = '[Failed]: 1 expected 2\n= Run Summary\nTests 1\nPassing Tests 0\nFailing Tests 1\n'
+
+test('a rejection gives the worker one correction, one tier up, and then checkpoints',async t=>{
+  const {call,git,base,events} = managedFixture(t)
+  const calls = []
+  const result = await call([...managerGoal,'--execute'],correcting({reviews:[reject],calls}))
+  assert.equal(result.result,'success',JSON.stringify(result.stop))
+  assert.deepEqual(calls.map(c=>c.purpose),['plan','worker','review','worker','review'])
+  assert.ok(!calls[1].prompt.includes('"problems"'))
+  assert.ok(calls[3].prompt.includes('"problems":"Keep the word original"'))
+  assert.ok(calls[4].prompt.includes('This is the corrected version'))
+  const [task] = result.tasks
+  assert.deepEqual(task.runs.map(r=>[r.status,r.tier]),[['failed','economic'],['done','standard']])
+  assert.deepEqual([task.attempts,result.attempts,result.manager.calls],[2,2,3])
+  assert.equal(task.correction.source,'manager')
+  assert.equal(task.managerReview.decision,'accept')
+  assert.equal(events.filter(e=>e.phase==='correction').length,1)
+  assert.equal(git(['rev-list','--count',`${base}..${result.branch}`]).trim(),'1')
+  assert.equal(git(['show',`${result.branch}:README.md`]),'second\n')
+  assert.equal((await call(['resume',result.id])).attempts,2)
+  assert.deepEqual((await call(['history'])).skipped,[])
+})
+
+test('failed GUT and import errors are corrected once with their evidence',async t=>{
+  for (const [source,extra,text] of [['gut',{gut:[failing]},'1 expected 2'],['import',{imports:[['Parse Error in test_time.gd']]},'Parse Error']]) {
+    const {call} = managedFixture(t)
+    const calls = []
+    const result = await call([...managerGoal,'--execute'],correcting({tasks:[{...regression,dependsOn:[]}],texts:['# one\n','# two\n'],calls,...extra}))
+    assert.equal(result.result,'success',source+JSON.stringify(result.stop))
+    assert.equal(result.tasks[0].correction.source,source)
+    assert.deepEqual(calls.map(c=>c.purpose),['plan','worker','worker','review'])
+    if (source === 'import') assert.ok(calls[2].prompt.includes(text))
+    else assert.ok(calls[2].prompt.includes('Failing Tests 1'))
+  }
+})
+
+test('a second failure, an unchanged correction and short budgets still block',async t=>{
+  for (const [options,args,attempts,message] of [
+    [{reviews:[reject,reject]},[],2,/Manager rejected/],
+    [{reviews:[reject],texts:['same\n','same\n']},[],2,/changed nothing/],
+    [{reviews:[reject]},['--max-attempts','1'],1,/Manager rejected/],
+    [{reviews:[reject]},['--max-manager-calls','2'],1,/Manager rejected/]]) {
+    const {call,git,base} = managedFixture(t)
+    const result = await call([...managerGoal,'--execute',...args],correcting(options))
+    assert.equal(result.result,'blocked')
+    assert.equal(result.attempts,attempts)
+    assert.match(result.stop.message,message)
+    assert.equal(git(['rev-list','--count',`${base}..${result.branch}`]).trim(),'0')
+    await assert.rejects(call(['resume',result.id,'--execute']),/blocked/)
+  }
+})
+
 test('unapproved high risk waits for a human; bad decisions and exhausted budgets stop',async t=>{
   const {call} = managedFixture(t)
   const paused = await call([...managerGoal,'--execute'],team({plan:{tasks:[{...doc,risk:'high'}]}}))
   assert.equal(paused.result,'approval')
   for (const plan of [{tasks:[doc],routes:{docs:{provider:'gemini',tier:'economic'}}},
-    {tasks:[doc],routes:{other:{provider:'claude',tier:'economic'}}}, {tasks:[doc],extra:true}])
+    {tasks:[doc],routes:{other:{provider:'claude',tier:'economic'}}}, {tasks:[doc],extra:true},
+    {tasks:[doc],routes:{docs:{provider:'claude',tier:'standard',reason:5}}},
+    {tasks:[doc],routes:{docs:{provider:'claude',tier:'standard',why:'x'}}}])
     await assert.rejects(call([...managerGoal,'--prepare'],team({plan})),/manager|unusable/i)
   const budget = await call([...managerGoal,'--execute','--max-manager-calls','1'],team({plan:{tasks:[doc]}}))
   assert.equal(budget.result,'budget')
@@ -869,6 +943,35 @@ test('manager falls back from a quota failure to the second model once',async t=
   assert.deepEqual(rows.map(r=>[r.action,r.model,r.estimatedUnits]),[['manager','sol',8],['manager','luna',8]])
   const auth = async (_,__,___,____,detail)=>{ detail.stderr = 'not logged in'; return 'failed' }
   await assert.rejects(call([...managerGoal,'--prepare'],auth),/Manager call failed \(auth\)/)
+})
+
+test('a tier above the estimate needs a reason and stays capped',async t=>{
+  const {routeTask} = await import('./plan.mjs')
+  const dir = mkdtempSync(join(tmpdir(),'route-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  const settings = {config,log:join(dir,'history.jsonl'),env:{}}
+  const simple = {instruction:'Add a regression test assertion',files:['tests/test_time.gd']}
+  const normal = {instruction:'Tweak the pet bowl position',files:['scripts/inn/pet.gd']}
+  const run = (task,tier,reason)=>{
+    const {tier:used,route} = routeTask(task,settings,{provider:'claude',tier,...(reason ? {reason} : {})})
+    return [used,route.adjusted]
+  }
+  assert.deepEqual(run(simple,'standard'),['economic',['tier-unjustified']])
+  assert.deepEqual(run(simple,'standard','Timing edge cases'),['standard',undefined])
+  assert.deepEqual(run(simple,'powerful','Timing edge cases'),['standard',['tier-capped']])
+  assert.deepEqual(run(normal,'standard'),['standard',undefined])
+  assert.deepEqual(run(normal,'powerful'),['standard',['tier-unjustified']])
+  assert.deepEqual(run(normal,'economic'),['economic',undefined])
+})
+
+test('a saved route reason is kept and resumes',async t=>{
+  const {call} = managedFixture(t)
+  const reason = 'Subtle wording '+'x'.repeat(400)
+  const saved = await call([...managerGoal,'--prepare'],team({plan:{tasks:[doc],routes:{docs:{provider:'claude',tier:'standard',reason}}}}))
+  assert.equal(saved.tasks[0].managerRoute.reason.length,300)
+  const done = await call(['resume',saved.id,'--execute'],team({}))
+  assert.equal(done.result,'success',JSON.stringify(done.stop))
+  assert.equal(done.tasks[0].runs[0].tier,'standard')
 })
 
 test('route proposals respect balance and eligibility',async t=>{

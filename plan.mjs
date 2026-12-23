@@ -43,13 +43,15 @@ export function complexity(task) {
 export const lowCostPath = file => /^(?:tests?\/|docs\/|README\.md$)/.test(file)
 export const testPath = file => /^tests?\//.test(file)
 const broad = /\b(all|every|across|everywhere|rewrite|also|entire|whole)\b/i
-const narrowCue = /\b(typos?|comments?|docs?|documentation|spelling|assertions?|readme|labels?|text|strings?|constants?|tooltips?|regression tests?|unit tests?|targeted gut|one|single)\b/i
+const narrowCue = /\b(typos?|comments?|docs?|documentation|spelling|assertions?|readme|labels?|text|strings?|constants?|tooltips?|regression tests?|unit tests?|targeted gut|one|single|func|functions?|methods?|helpers?)\b/i
+// GDScript's String type is not a wording cue.
+const stringType = /\bString(?:Name)?\b/g
 export function modelLevel(task, files = []) {
   if (complexWords.test(task)) return 2
   if (broad.test(task)) return 1
   const small = Array.isArray(files) && files.length >= 1 && files.length <= 2
   const lowCost = files.length && files.every(lowCostPath)
-  if (task.length <= 400 && (small || !files.length) && (lowCost || narrowCue.test(task))) return 0
+  if (task.length <= 400 && (small || !files.length) && (lowCost || narrowCue.test(task.replace(stringType, '')))) return 0
   return 1
 }
 
@@ -140,7 +142,8 @@ export function managerModels(config, env = process.env) {
   return [...new Set(models)]
 }
 
-// A manager route is a proposal. Code caps it at one tier above the rule estimate, requires an
+// A manager route is a proposal. A tier above the rule estimate needs a written reason and is
+// capped at one tier above it; without a reason the estimate applies. Code also requires an
 // eligible subscription and keeps the rolling provider workload within balanceLimit units.
 export const balanceLimit = 16
 export function routeTask(task, {config, log, env}, proposal) {
@@ -150,9 +153,11 @@ export function routeTask(task, {config, log, env}, proposal) {
   const rule = run()
   if (!proposal) return {...rule, route:{source:'rules'}}
   const adjusted = []
-  const cap = Math.min(2, tiers.indexOf(rule.estimatedComplexity) + 1)
+  const estimate = tiers.indexOf(rule.estimatedComplexity)
+  const cap = Math.min(2, estimate + 1)
   let tier = proposal.tier
-  if (tiers.indexOf(tier) > cap) { tier = tiers[cap]; adjusted.push('tier-capped') }
+  if (tiers.indexOf(tier) > estimate && !proposal.reason) { tier = tiers[estimate]; adjusted.push('tier-unjustified') }
+  else if (tiers.indexOf(tier) > cap) { tier = tiers[cap]; adjusted.push('tier-capped') }
   const attempt = only => { try { return run(tier, only) } catch { return null } }
   let chosen = attempt(proposal.provider)
   if (!chosen) adjusted.push('provider-ineligible')
