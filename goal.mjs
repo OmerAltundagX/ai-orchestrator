@@ -358,7 +358,7 @@ export async function goalCommand({action, arg, values, project, findProject = (
     check(!Object.values(queue.results).some(result => ['running','blocked'].includes(result.status) && !result.aside),
       'Queue has an interrupted or blocked attempt. Review worktree manually.')
   }
-  const settings = {config:readJson(join(local, 'config.json')), log:join(local, 'history.jsonl'), env}
+  const settings = {config:readJson(join(local, 'config.json')), log:join(local, 'history.jsonl'), env, down:new Set()}
   if (creating) {
     const maxTasks = budget(values['max-tasks'], 6, 16)
     const maxAttempts = budget(values['max-attempts'], 8, 32)
@@ -367,8 +367,8 @@ export async function goalCommand({action, arg, values, project, findProject = (
     if (!values.execute && !values.prepare) {
       if (direct) return {dryRun:true, action, result:'preview', tasks:submitted, maxTasks, maxAttempts}
       if (managing) {
-        const models = managerModels(settings.config, settings.env)
-        check(models.length, 'No eligible manager model. Check codex.manager, subscriptionVerified, paidOverageEnabled=false and that codex.remainingPercent is not 0.')
+        const models = managerModels(settings.config, settings.env).map(({model}) => model)
+        check(models.length, 'No eligible manager model. Check codex.manager or claude.manager, subscriptionVerified, paidOverageEnabled=false and that remainingPercent is not 0.')
         return {dryRun:true, action, manager:{models, maxCalls}, maxTasks, maxAttempts,
           next:'Use --prepare to let the manager plan and route for review, or --execute to run'}
       }
@@ -409,7 +409,7 @@ export async function goalCommand({action, arg, values, project, findProject = (
 
   let stuck = stuckTasks(queue)
   let settled = true
-  const down = new Set()
+  const down = settings.down
   const first = queue.tasks.find(task => queue.results[task.id]?.status !== 'done' && !stuck.has(task.id))
   if (values['approve-task']) check(first?.id === values['approve-task'] && first.risk === 'high',
     'Approval must name the next high-risk task in the saved plan')

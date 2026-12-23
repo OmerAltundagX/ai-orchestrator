@@ -7,7 +7,7 @@ import { failureReason } from './failure.mjs'
 import { parseReply, sanitize } from './sanitize.mjs'
 import { worker } from './process.mjs'
 
-// The manager (GPT-6.3 Astra, falling back to GPT-6.2 Sol) plans, proposes routes, approves
+// The manager (GPT-6.3 Astra, then GPT-6.2 Sol, then a Claude model) plans, proposes routes, approves
 // high-risk tasks and reviews each validated diff. It only returns JSON decisions: this code
 // runs every command, enforces scope, quota and balance, and never lets the manager merge,
 // publish, delete or widen a task's files.
@@ -29,24 +29,36 @@ function parse(detail) {
   return detail.truncated ? undefined : parseReply(detail.stdout)
 }
 
-// One decision, with one fallback model only when the first reports quota or model trouble.
-// `spend` charges the queue budget before each launch and throws when it is exhausted.
+// One decision. The provider's second model is tried only after quota or model trouble; the other
+// provider takes over after any failure, because a read-only call leaves nothing behind. Models that
+// failed are not tried again in this run. `spend` charges the queue budget before each launch and
+// throws when it is exhausted. `settings.down` collects providers that workers should avoid too.
 export async function askManager({settings, execute, cwd, prompt, purpose, id, progress, spend}) {
-  const models = managerModels(settings.config, settings.env)
-  check(models.length, 'No eligible manager model. Check codex.manager, subscriptionVerified, paidOverageEnabled=false and that codex.remainingPercent is not 0.')
-  let why
-  for (const model of models) {
+  const failed = settings.failedManagers ??= new Set()
+  const eligible = managerModels(settings.config, settings.env)
+  check(eligible.length, 'No eligible manager model. Check codex.manager or claude.manager, subscriptionVerified, paidOverageEnabled=false and that remainingPercent is not 0.')
+  const models = eligible.filter(({model}) => !failed.has(model))
+  check(models.length, 'Manager call failed: every configured manager model has already failed in this run.')
+  const reasons = []
+  for (const {provider, model} of models) {
+    if (failed.has(model)) continue
     spend()
-    const info = {provider:'codex', model, tier:'powerful', estimatedUnits:managerUnits}
+    const info = {provider, model, tier:'powerful', estimatedUnits:managerUnits}
     progress({phase:'manager', purpose, model})
     appendFileSync(settings.log, JSON.stringify({action:'manager', id, purpose, date:new Date().toISOString(), ...info}) + '\n')
     const detail = {capture:24000}
     const result = await execute(cwd, worker({...info, readOnly:true}), settings.config.timeoutSeconds, prompt, detail)
     if (result === 'success') return {model, reply:parse(detail), sample:sanitize(String(detail.stdout ?? '').slice(-600), [], 300)}
-    why = failureReason(result, detail)
-    if (!['quota', 'model'].includes(why.kind)) break
+    const why = failureReason(result, detail)
+    reasons.push(`${model} (${why.kind}): ${why.hint}${why.errorSummary ? ' ' + why.errorSummary : ''}`)
+    progress({phase:'manager-failed', purpose, model, reason:why.kind})
+    failed.add(model)
+    if (!['quota', 'model'].includes(why.kind))
+      for (const other of models) if (other.provider === provider) failed.add(other.model)
+    if (['quota', 'auth', 'launch'].includes(why.kind) && models.every(other => other.provider !== provider || failed.has(other.model)))
+      settings.down?.add(provider)
   }
-  throw Error(`Manager call failed (${why.kind}): ${why.hint}${why.errorSummary ? ' ' + why.errorSummary : ''}`)
+  throw Error('Manager call failed: ' + reasons.join(' | '))
 }
 
 // AGENTS.md and CLAUDE.md go into the prompt so the manager never depends on shell reads.
@@ -85,6 +97,8 @@ Without one, the orchestrator uses its own estimate. Omit "reason" for economic.
 estimated units: claude ${units.claude}, codex ${units.codex}. The orchestrator may cap or change a route.
 
 Approvals: tasks touching autoload, scenes, saves, settings, controls, translations or broad behaviour are high risk.
+The orchestrator also raises most tasks that change a game script to high risk, whatever risk you return, and a high-risk
+task without an approval stops the run. So decide on an approval for every task that changes anything but docs or tests.
 Approve one only after checking it is scoped, reversible on its isolated branch and covered by targeted GUT.
 Omit a task from approvals to leave it for the human. Destructive, publishing, dependency and Git integration work is never approvable.`
 }

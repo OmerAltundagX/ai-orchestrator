@@ -89,10 +89,10 @@ export function filterGut(streams, detail, limit = 8000) {
 export function worker({provider, model, readOnly = false}) {
   if (provider === 'claude') return [
     win ? join(env.USERPROFILE,'.local','bin','claude.exe') : 'claude',
-    ['-p','--model',model,'--permission-mode','acceptEdits','--no-session-persistence',
+    ['-p','--model',model,'--permission-mode',readOnly ? 'default' : 'acceptEdits','--no-session-persistence',
       '--strict-mcp-config','--disable-slash-commands','--setting-sources','project,local',
-      '--tools','Read,Glob,Grep,Edit,Write',
-      '--disallowed-tools','Bash','WebFetch','WebSearch','Agent','Task','NotebookEdit',
+      '--tools',readOnly ? 'Read,Glob,Grep' : 'Read,Glob,Grep,Edit,Write',
+      '--disallowed-tools',...(readOnly ? ['Edit','Write'] : []),'Bash','WebFetch','WebSearch','Agent','Task','NotebookEdit',
       'Edit(tools/ai-orchestrator/**)','Write(tools/ai-orchestrator/**)']]
   // codex exec (0.179) does not inherit the top-level -a: without its own approval_policy the thread
   // asks a human, and exec rejects every such request, so even reading AGENTS.md fails. "never"

@@ -48,7 +48,7 @@ Copy-Item config.example.json local/config.json
 **3. Fill in `local/config.json`.** Set `godot` to the full path of the Godot console executable. For each provider you use:
 
 - List the model IDs its CLI offers in `available`, then assign them to `economic`, `standard` and `powerful`.
-- For Codex, also set `manager.primary` to a strong model.
+- For Codex, also set `manager.primary` to a strong model. Set it for Claude too if Claude should take over planning and review when Codex cannot run.
 - Turn off paid overage in your account. Only then set `subscriptionVerified` to `true` and `paidOverageEnabled` to `false`.
 
 A provider you do not use can stay as it is.

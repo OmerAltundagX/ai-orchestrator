@@ -41,8 +41,8 @@ export function quota(local, env) {
       routes[tier] = null
     }
   }
-  const manager = {configured:[config.codex?.manager?.primary,config.codex?.manager?.fallback].filter(m=>m != null),
-    eligible:managerModels(config,env)}
+  const manager = {configured:['codex','claude'].flatMap(p=>[config[p]?.manager?.primary,config[p]?.manager?.fallback]).filter(m=>m != null),
+    eligible:managerModels(config,env).map(m=>m.model)}
   return {action:'quota',dryRun:true,window:40,attempts:attempts.length,providers:rows,routes,manager,
     note:'Manual snapshots only. Null means unknown. Units estimate CLI workload, excluding interactive Codex manager usage.'}
 }
@@ -159,7 +159,7 @@ function diagnoseQueue(report) {
     if (/^Manager rejected/.test(msg)) return {...output,stage:'manager',reason:'review-rejected',
       decision:task?.managerReview?.reason ?? task?.correction?.reason,inspect:'Read the manager reason and the preserved diff before deciding on a new goal.'}
     if (/^Manager /.test(msg)) return {...output,stage:'manager',reason:'manager-failed',
-      inspect:'Check the manager model, quota snapshot and Codex sign-in.'}
+      inspect:'Check the manager models, quota snapshots and sign-in of Codex and Claude.'}
     if (/^Worker /.test(msg)) return {...output,stage:'worker',reason:'incomplete-or-unverified',
       ...(task?.worker?.responseSample ? {responseSample:task.worker.responseSample} : {})}
     if (/^(Unexpected Git change|Changed-file limit|Validation changed)/.test(msg))

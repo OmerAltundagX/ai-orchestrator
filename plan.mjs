@@ -127,19 +127,24 @@ export function providerUnits(history) {
   return units
 }
 
-// The manager runs only on Codex, from codex.manager.primary, then codex.manager.fallback.
-// Worker pause markers do not apply; billing overrides, unverified accounts and a zero quota do.
+// The manager runs on Codex, from codex.manager.primary, then codex.manager.fallback. Claude takes
+// over from claude.manager when no Codex manager can run. Worker pause markers do not apply;
+// billing overrides, unverified accounts and a zero quota do.
 export function managerModels(config, env = process.env) {
-  const p = config.codex
-  const m = p?.manager
-  check(m === undefined || (m && typeof m === 'object' && !Array.isArray(m) &&
-    Object.keys(m).every(key => ['primary','fallback'].includes(key))), 'Invalid manager configuration')
-  const models = [m?.primary, m?.fallback].filter(model => model != null)
-  check(models.every(model => Array.isArray(p.available) && p.available.includes(model)),
-    'Manager model missing from verified CLI list')
-  if (p.subscriptionVerified !== true || p.paidOverageEnabled !== false || p.remainingPercent === 0 ||
-    billingEnv.codex.some(name => env[name])) return []
-  return [...new Set(models)]
+  const models = []
+  for (const provider of ['codex', 'claude']) {
+    const p = config[provider]
+    const m = p?.manager
+    check(m === undefined || (m && typeof m === 'object' && !Array.isArray(m) &&
+      Object.keys(m).every(key => ['primary','fallback'].includes(key))), 'Invalid manager configuration')
+    const named = [...new Set([m?.primary, m?.fallback].filter(model => model != null))]
+    check(named.every(model => Array.isArray(p.available) && p.available.includes(model)),
+      'Manager model missing from verified CLI list')
+    if (!named.length || p.subscriptionVerified !== true || p.paidOverageEnabled !== false || p.remainingPercent === 0 ||
+      billingEnv[provider].some(name => env[name])) continue
+    models.push(...named.map(model => ({provider, model})))
+  }
+  return models
 }
 
 // A manager route is a proposal. A tier above the rule estimate needs a written reason and is

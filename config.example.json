@@ -2,6 +2,10 @@
   "timeoutSeconds": 900,
   "godot": null,
   "claude": {
+    "manager": {
+      "primary": null,
+      "fallback": null
+    },
     "subscriptionVerified": false,
     "paidOverageEnabled": true,
     "available": [],

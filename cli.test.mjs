@@ -815,6 +815,7 @@ test('manager plans, routes within caps, approves high risk and reviews before e
   assert.deepEqual(calls.map(c=>c.purpose),['plan','worker','review','worker','review'])
   assert.deepEqual(calls.filter(c=>c.purpose==='worker').map(c=>c.provider),['codex','claude'])
   assert.ok(calls[0].prompt.includes('test rules'))
+  assert.ok(calls[0].prompt.includes('decide on an approval for every task'))
   assert.ok(calls[2].prompt.includes('+corrected'))
   const [docs,reg] = result.tasks
   assert.deepEqual(docs.runs[0].route.adjusted,['tier-capped'])
@@ -1087,7 +1088,7 @@ test('manager falls back from a quota failure to the second model once',async t=
   const rows = readFileSync(join(local,'history.jsonl'),'utf8').trim().split('\n').map(l=>JSON.parse(l))
   assert.deepEqual(rows.map(r=>[r.action,r.model,r.estimatedUnits]),[['manager','sol',8],['manager','luna',8]])
   const auth = async (_,__,___,____,detail)=>{ detail.stderr = 'not logged in'; return 'failed' }
-  await assert.rejects(call([...managerGoal,'--prepare'],auth),/Manager call failed \(auth\)/)
+  await assert.rejects(call([...managerGoal,'--prepare'],auth),/Manager call failed: sol \(auth\)/)
 })
 
 test('a tier above the estimate needs a reason and stays capped',async t=>{
@@ -1117,6 +1118,51 @@ test('a saved route reason is kept and resumes',async t=>{
   const done = await call(['resume',saved.id,'--execute'],team({}))
   assert.equal(done.result,'success',JSON.stringify(done.stop))
   assert.equal(done.tasks[0].runs[0].tier,'standard')
+})
+
+test('Claude takes over as a read-only manager when Codex cannot run',async t=>{
+  const withClaude = {...managed,claude:{...managed.claude,manager:{primary:'mock'}}}
+  const start = stderr=>{
+    const f = managedFixture(t), models = []
+    writeFileSync(join(f.local,'config.json'),JSON.stringify(withClaude))
+    const fake = team({plan:{tasks:[doc],routes:{docs:{provider:'codex',tier:'economic'}}}})
+    return {...f,models,fake:async (dir,command,seconds,prompt,detail)=>{
+      if (!isManager(prompt)) {
+        if (prompt) models.push('worker:'+(command[1][0] === '-p' ? 'claude' : 'codex'))
+        return fake(dir,command,seconds,prompt,detail)
+      }
+      models.push(modelOf(command))
+      if (modelOf(command) !== 'mock') { detail.stderr = stderr; detail.exitCode = 1; return 'failed' }
+      const args = command[1]
+      assert.equal(args[args.indexOf('--tools')+1],'Read,Glob,Grep')
+      assert.equal(args[args.indexOf('--permission-mode')+1],'default')
+      // The shared fake checks Codex's sandbox flag, which Claude does not have.
+      return fake(dir,[command[0],[...args,'read-only']],seconds,prompt,detail)
+    }}
+  }
+  const quota = start('usage limit reached')
+  assert.deepEqual((await quota.call([...managerGoal])).manager.models,['sol','luna','mock'])
+  const result = await quota.call([...managerGoal,'--execute'],quota.fake)
+  assert.equal(result.result,'success',JSON.stringify(result.stop))
+  // Both Codex models fail once, then neither the review nor the worker goes back to Codex.
+  assert.deepEqual(quota.models,['sol','luna','mock','worker:claude','mock'])
+  assert.equal(result.manager.calls,4)
+  assert.equal((await quota.call(['quota'])).providers[0].managers,2)
+  const auth = start('not logged in')
+  assert.equal((await auth.call([...managerGoal,'--prepare'],auth.fake)).result,'prepared')
+  assert.deepEqual(auth.models,['sol','mock'])
+  const off = start('')
+  assert.equal((await off.call([...managerGoal,'--prepare'],off.fake,{OPENAI_API_KEY:'x'})).result,'prepared')
+  assert.deepEqual(off.models,['mock'])
+  const dead = start('usage limit reached')
+  await assert.rejects(dead.call([...managerGoal,'--prepare'],async (_,c,__,___,d)=>{ d.stderr = 'usage limit reached'; return 'failed' }),
+    /sol \(quota\).*mock \(quota\)/)
+})
+
+test('a worker keeps its edit tools and a read-only Claude has none',()=>{
+  const tools = readOnly=>{ const args = worker({provider:'claude',model:'m',readOnly})[1]; return args[args.indexOf('--tools')+1] }
+  assert.equal(tools(false),'Read,Glob,Grep,Edit,Write')
+  assert.equal(tools(true),'Read,Glob,Grep')
 })
 
 test('route proposals respect balance and eligibility',async t=>{
