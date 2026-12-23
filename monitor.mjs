@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { check, plan, recentAttempts, billingEnv, workerConfig, managerModels } from './plan.mjs'
 import { bashPath, godotPath, worker } from './process.mjs'
 import { usesLfs } from './worktree.mjs'
+import { measured } from './usage.mjs'
 import { gitCommand, gitStatus, verifyAiSettings } from './worktree.mjs'
 
 const providers = ['claude','codex']
@@ -43,8 +44,11 @@ export function quota(local, env) {
   }
   const manager = {configured:['codex','claude'].flatMap(p=>[config[p]?.manager?.primary,config[p]?.manager?.fallback]).filter(m=>m != null),
     eligible:managerModels(config,env).map(m=>m.model)}
-  return {action:'quota',dryRun:true,window:40,attempts:attempts.length,providers:rows,routes,manager,
-    note:'Manual snapshots only. Null means unknown. Units estimate CLI workload, excluding interactive Codex manager usage.'}
+  let log = []
+  try { log = readFileSync(join(local,'history.jsonl'),'utf8').split('\n').filter(Boolean).map(line=>JSON.parse(line)) }
+  catch (error) { if (error.code !== 'ENOENT') throw error }
+  return {action:'quota',dryRun:true,window:40,attempts:attempts.length,providers:rows,routes,manager,tokens:measured(log),
+    note:'Manual snapshots only. Null means unknown. Units estimate CLI workload; tokens are averages per call reported by the CLIs (input includes cached). Both exclude interactive Codex manager usage.'}
 }
 
 export function health(project, local, env, {gitRun=gitCommand, isFile=path=>statSync(path).isFile()}={}) {

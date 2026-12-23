@@ -6,6 +6,7 @@ import { secretText } from './context.mjs'
 import { failureReason } from './failure.mjs'
 import { parseReply, sanitize } from './sanitize.mjs'
 import { worker } from './process.mjs'
+import { runAi } from './usage.mjs'
 
 // The manager (GPT-6.3 Astra, then GPT-6.2 Sol, then a Claude model) plans, proposes routes, approves
 // high-risk tasks and reviews each validated diff. It only returns JSON decisions: this code
@@ -23,6 +24,12 @@ export function managerBudget(raw, tasks) {
   if (raw === undefined) return Math.min(maxManagerCalls, tasks + 4)
   check(/^[1-9][0-9]*$/.test(raw) && Number(raw) <= maxManagerCalls, 'Invalid manager call budget')
   return Number(raw)
+}
+
+// Real token counts, kept apart from the scheduling estimates.
+export function recordUsage(log, id, purpose, {provider, model}, detail) {
+  if (detail.usage) appendFileSync(log, JSON.stringify({action:'usage', id, purpose, date:new Date().toISOString(),
+    provider, model, ...detail.usage}) + '\n')
 }
 
 function parse(detail) {
@@ -47,7 +54,8 @@ export async function askManager({settings, execute, cwd, prompt, purpose, id, p
     progress({phase:'manager', purpose, model})
     appendFileSync(settings.log, JSON.stringify({action:'manager', id, purpose, date:new Date().toISOString(), ...info}) + '\n')
     const detail = {capture:24000}
-    const result = await execute(cwd, worker({...info, readOnly:true}), settings.config.timeoutSeconds, prompt, detail)
+    const result = await runAi(execute, cwd, provider, worker({...info, readOnly:true}), settings.config.timeoutSeconds, prompt, detail)
+    recordUsage(settings.log, id, purpose === 'plan' ? 'manager-plan' : 'manager-review', info, detail)
     if (result === 'success') return {model, reply:parse(detail), sample:sanitize(String(detail.stdout ?? '').slice(-600), [], 300)}
     const why = failureReason(result, detail)
     reasons.push(`${model} (${why.kind}): ${why.hint}${why.errorSummary ? ' ' + why.errorSummary : ''}`)

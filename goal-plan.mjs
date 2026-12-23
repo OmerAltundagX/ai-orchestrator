@@ -86,7 +86,8 @@ export function validatePlan(raw, limit, project = null) {
 
 export function plannerPrompt(goal, limit, escalated, context = {files:[]}) {
   return `You are a read-only project planner, NOT a worker.
-Read AGENTS.md and CLAUDE.md if they exist. Inspect relevant files only.
+Follow AGENTS.md and CLAUDE.md if they exist. Read them only if their text is not already in your context.
+Inspect relevant files only, and only when the text below is not enough.
 Your job is to PRODUCE A PLAN for future workers.
 The planner must not edit files or run tests itself.
 Future workers are allowed to make scoped edits. The orchestrator itself runs Godot import and

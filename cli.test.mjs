@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { main } from './cli.mjs'
-import { verifyImport, gutOutputErrors } from './goal.mjs'
+import { verifyImport, gutOutputErrors, embeddedFiles } from './goal.mjs'
+import { unwrap, runAi, measured } from './usage.mjs'
 import { plan, classify, modelLevel } from './plan.mjs'
 import { collectContext, contextPathOk, limits, goalTerms } from './context.mjs'
 import { failureReason } from './failure.mjs'
@@ -1163,6 +1164,72 @@ test('a worker keeps its edit tools and a read-only Claude has none',()=>{
   const tools = readOnly=>{ const args = worker({provider:'claude',model:'m',readOnly})[1]; return args[args.indexOf('--tools')+1] }
   assert.equal(tools(false),'Read,Glob,Grep,Edit,Write')
   assert.equal(tools(true),'Read,Glob,Grep')
+})
+
+const claudeReply = (result,extra = {})=>JSON.stringify({type:'result',result,is_error:false,num_turns:3,
+  usage:{input_tokens:2,cache_creation_input_tokens:100,cache_read_input_tokens:50,output_tokens:9},...extra})
+const codexReply = text=>[{type:'thread.started'},{type:'item.completed',item:{type:'agent_message',text:'working'}},
+  {type:'item.completed',item:{type:'agent_message',text}},
+  {type:'turn.completed',usage:{input_tokens:200,cached_input_tokens:150,output_tokens:7}}].map(e=>JSON.stringify(e)).join('\n')
+
+test('CLI envelopes give the final reply, real token counts and hidden errors',async()=>{
+  assert.deepEqual(unwrap('claude',claudeReply('hi')),{text:'hi',failed:false,usage:{input:152,cached:50,output:9,turns:3}})
+  assert.deepEqual(unwrap('codex','cut off line}\n'+codexReply('hi')),{text:'hi',failed:false,usage:{input:200,cached:150,output:7,turns:1}})
+  for (const plain of ['','{"status":"complete","summary":"x"}','text']) {
+    assert.equal(unwrap('claude',plain),null)
+    assert.equal(unwrap('codex',plain),null)
+  }
+  const go = async (provider,stdout,capture = 100)=>{
+    const detail = {capture}
+    const result = await runAi(async (_,__,___,____,d)=>{ d.stdout = stdout; d.stderr = ''; return 'success' },'.',provider,[],1,'x',detail)
+    return {result,detail}
+  }
+  const limited = await go('claude',claudeReply('usage limit reached',{is_error:true}))
+  assert.equal(limited.result,'failed')
+  assert.equal(failureReason(limited.result,limited.detail).kind,'quota')
+  const codexError = await go('codex',JSON.stringify({type:'turn.failed',error:{message:'usage limit reached'}}))
+  assert.equal(failureReason(codexError.result,codexError.detail).kind,'quota')
+  assert.equal((await go('claude',claudeReply('x'.repeat(101)))).detail.truncated,true)
+})
+
+test('usage is recorded for each call and reported by quota',async t=>{
+  const {call,local} = managedFixture(t)
+  const fake = team({plan:{tasks:[doc],routes:{docs:{provider:'claude',tier:'economic'}}}})
+  const result = await call([...managerGoal,'--execute'],async (dir,command,seconds,prompt,detail)=>{
+    const outcome = await fake(dir,command,seconds,prompt,detail)
+    if (prompt) detail.stdout = command[1][0] === '-p' ? claudeReply(detail.stdout) : codexReply(detail.stdout)
+    return outcome
+  })
+  assert.equal(result.result,'success',JSON.stringify(result.stop))
+  assert.equal(result.tasks[0].runs[0].usage.input,152)
+  const {tokens,attempts} = await call(['quota'])
+  assert.equal(attempts,3)
+  assert.deepEqual(tokens.map(x=>[x.purpose,x.calls,x.averageInput,x.averageCached]).sort(),
+    [['manager-plan',1,200,150],['manager-review',1,200,150],['worker',1,152,50]])
+  assert.deepEqual(measured([]),[])
+  assert.equal(existsSync(join(local,'lock')),false)
+})
+
+test('workers get the project rules in the prompt, and Codex also the scoped files',t=>{
+  const {cwd} = fixture(t)
+  const task = {files:['tests/test_time.gd','tests/test_new.gd']}
+  const names = provider=>embeddedFiles(cwd,task,provider).map(f=>f.path)
+  assert.deepEqual(names('claude'),['AGENTS.md','CLAUDE.md'])
+  assert.deepEqual(names('codex'),['CLAUDE.md','tests/test_time.gd'])
+  writeFileSync(join(cwd,'tests/test_time.gd'),'password = "abcdefghijklmnop"\n')
+  writeFileSync(join(cwd,'CLAUDE.md'),'x'.repeat(24001))
+  assert.deepEqual(names('codex'),[])
+})
+
+test('a worker that claims completion without edits gets one correction',async t=>{
+  const {call} = managedFixture(t)
+  let n = 0
+  const result = await call([...managerGoal,'--execute'],async (dir,command,seconds,prompt,detail)=>{
+    if (prompt && !isManager(prompt) && n++ === 0) { Object.assign(detail,{exitCode:0,stdout:completed('Done')}); return 'success' }
+    return team({plan:{tasks:[doc]}})(dir,command,seconds,prompt,detail)
+  })
+  assert.equal(result.result,'success',JSON.stringify(result.stop))
+  assert.equal(result.tasks[0].correction.source,'worker')
 })
 
 test('route proposals respect balance and eligibility',async t=>{

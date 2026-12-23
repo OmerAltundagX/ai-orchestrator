@@ -90,7 +90,7 @@ Run each as `node cli.mjs <command>`. Add `--project NAME` to `manage`, `health`
 - Task, worker and manager budgets cap every run. Change them with `--max-tasks`, `--max-attempts` and `--max-manager-calls`.
 - Workers cannot edit `addons`, `assets`, `project.godot` or agent instructions. Deleting, publishing, installing and merging stay manual.
 - The manager can approve high-risk tasks. Any it does not approve wait for you.
-- Usage figures are estimates. The tool cannot read your real subscription limits.
+- `quota` shows the real token counts of past calls. The tool cannot read how much of your subscription limit is left.
 - Task text and file excerpts are sent to the AI providers. Files that look like they hold secrets are left out, but keep secrets out of goals and tracked files.
 
 ## More

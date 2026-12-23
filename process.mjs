@@ -86,10 +86,17 @@ export function filterGut(streams, detail, limit = 8000) {
   return written
 }
 
+// Replaces Claude Code's general system prompt, which every turn would resend. The rules that
+// matter here are in the task prompt and in the tool and permission flags.
+const claudeSystem = readOnly => readOnly
+  ? 'You review and plan work in a Godot 4 project. Follow the user message exactly. Use the read tools only when the given text is not enough. Return only the JSON it asks for.'
+  : 'You are a coding worker in a Godot 4 project. Follow the user message exactly and match the style of the existing code. Read a file before editing it. Read all files you need in one step, make all edits in one step, and do not read a file again after editing it. Return only the JSON the user message asks for.'
+
 export function worker({provider, model, readOnly = false}) {
   if (provider === 'claude') return [
     win ? join(env.USERPROFILE,'.local','bin','claude.exe') : 'claude',
     ['-p','--model',model,'--permission-mode',readOnly ? 'default' : 'acceptEdits','--no-session-persistence',
+      '--output-format','json','--system-prompt',claudeSystem(readOnly),
       '--strict-mcp-config','--disable-slash-commands','--setting-sources','project,local',
       '--tools',readOnly ? 'Read,Glob,Grep' : 'Read,Glob,Grep,Edit,Write',
       '--disallowed-tools',...(readOnly ? ['Edit','Write'] : []),'Bash','WebFetch','WebSearch','Agent','Task','NotebookEdit',
@@ -101,7 +108,7 @@ export function worker({provider, model, readOnly = false}) {
   // is "blocked by policy" under approval "never". Name the elevated sandbox Codex already set up.
   const args = ['-a','never','exec','-c','approval_policy="never"',
     ...(win ? ['-c','windows.sandbox="elevated"'] : []),'--ephemeral','--ignore-user-config','--no-subagents',
-    '--sandbox',readOnly ? 'read-only' : 'workspace-write','--color','never','--model',model,'-']
+    '--sandbox',readOnly ? 'read-only' : 'workspace-write','--color','never','--json','--model',model,'-']
   return win ? [process.execPath,[join(env.APPDATA,'npm','node_modules','@openai','codex','bin','codex.js'),...args]]
     : ['codex',args]
 }
