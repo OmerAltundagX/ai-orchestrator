@@ -91,6 +91,8 @@ const hints = {
   scheduling:'Inspect health and quota reports for unavailable tiers or subscription restrictions.',
   interrupted:'Check for surviving processes and partial changes before any further action.',
   blocked:'Inspect the preserved worktree and scope. Do not resume this queue.',
+  partial:'Review the set-aside changes listed under setAside. The other tasks are committed on the branch. Plan a new goal for the rest.',
+  'final-check':'The final check was interrupted. Resume the queue to repeat it.',
   retry:'Review the worker failure and remaining budget before considering a retry.',
   complete:'Review the branch diff and validation evidence before integration.',
   pending:'Review the saved plan and prerequisites before execution.'
@@ -133,6 +135,10 @@ function diagnoseQueue(report) {
   check(Object.hasOwn(hints,state),'Unknown queue state')
   const output = {action:'diagnose',dryRun:true,id:report.id,branch:report.branch,state,
     task:task?.id,attempts:report.attempts,maxAttempts:report.maxAttempts,next:hints[state]}
+  if (task?.aside) output.setAside = 'local/' + task.aside
+  if (/^Final check failed/.test(report.stop?.message ?? '')) return {...output,stage:'final-check',
+    reason:report.stop.message,tests:report.finalCheck?.tests,
+    inspect:'Tasks passed one by one but not together. Review the branch commits and local/logs/'+report.id+'.'}
   const failed = task?.tests?.find(test=>test.result !== 'success')
   const imp = task?.import
   if (task?.review?.passed === false) return {...output,stage:'review',reason:'review-findings',
@@ -148,7 +154,7 @@ function diagnoseQueue(report) {
   if (state === 'scheduling' || state === 'budget') return output
   if (Object.hasOwn(workerHints,task?.worker?.reason)) return {...output,stage:'worker',
     reason:task.worker.reason,exitCode:task.worker.exitCode,inspect:workerHints[task.worker.reason]}
-  if (state === 'blocked') {
+  if (state === 'blocked' || state === 'partial') {
     const msg = report.stop.message ?? ''
     if (/^Manager rejected/.test(msg)) return {...output,stage:'manager',reason:'review-rejected',
       decision:task?.managerReview?.reason ?? task?.correction?.reason,inspect:'Read the manager reason and the preserved diff before deciding on a new goal.'}

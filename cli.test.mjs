@@ -12,7 +12,7 @@ import { failureReason } from './failure.mjs'
 import { validatePlan, allowedPath } from './goal-plan.mjs'
 import { sanitize } from './sanitize.mjs'
 import { scanGodotOutput, validation, run, worker } from './process.mjs'
-import { gitCommand, createWorktree } from './worktree.mjs'
+import { gitCommand, createWorktree, setAside } from './worktree.mjs'
 
 const entry = {subscriptionVerified:true,paidOverageEnabled:false,available:['mock','luna','sol'],
   economic:'mock',standard:'mock',powerful:'mock',remainingPercent:null}
@@ -895,6 +895,151 @@ test('failed GUT and import errors are corrected once with their evidence',async
     if (source === 'import') assert.ok(calls[2].prompt.includes(text))
     else assert.ok(calls[2].prompt.includes('Failing Tests 1'))
   }
+})
+
+// Three small tasks; `worker` and `gut` decide each call, everything else succeeds.
+const part = (id,file,dependsOn = [])=>({id,instruction:'Add a regression test assertion',dependsOn,files:[file],maxChangedFiles:1,gut:['test_'+id],risk:'routine'})
+function crew({tasks, routes = {}, worker = ()=>{}, gut = ()=>true, review = ()=>true, log = []}) {
+  return async (dir,command,seconds,prompt,detail)=>{
+    detail.exitCode = 0
+    if (isManager(prompt)) {
+      const id = tasks.find(task=>prompt.includes('Task: {"id":"'+task.id+'"'))?.id
+      detail.stdout = JSON.stringify(id ? review(id) ? {decision:'accept',reason:'Good'} : {decision:'reject',reason:'Wrong value in '+id} : {tasks,routes:Object.fromEntries(Object.entries(routes).filter(([id])=>tasks.some(task=>task.id===id)))})
+      return 'success'
+    }
+    if (prompt) {
+      const {id,files} = tasks.find(task=>prompt.includes(JSON.stringify(task.files)))
+      const provider = command[1][0] === '-p' ? 'claude' : 'codex'
+      log.push(id+':'+provider)
+      const outcome = worker(id,provider,dir)
+      if (outcome) { detail.stderr = 'Error: usage limit reached'; detail.exitCode = 1; return outcome }
+      writeFileSync(join(dir,files[0]),'# '+id+' '+log.length+'\n')
+      detail.stdout = completed('Edited')
+    } else if (command[1].includes('--import')) detail.godotImportScan = {complete:true,errors:[]}
+    else {
+      const selector = command[1].find(a=>a.startsWith('-gselect=')).slice(9)
+      log.push(selector)
+      if (!gut(selector,log)) { detail.stdout = failing; detail.exitCode = 1; return 'failed' }
+      detail.stdout = passing
+    }
+    return 'success'
+  }
+}
+const toClaude = Object.fromEntries(['one','two','three'].map(id=>[id,{provider:'claude',tier:'economic'}]))
+
+test('a worker that cannot run is replaced by the other provider for the rest of the run',async t=>{
+  const {call,events} = managedFixture(t)
+  const log = [], tasks = [part('one','tests/test_time.gd'),part('two','tests/test_two.gd')]
+  const result = await call([...managerGoal,'--execute'],crew({tasks,routes:toClaude,log,worker:(_,p)=>p==='claude' && 'failed'}))
+  assert.equal(result.result,'success',JSON.stringify(result.stop))
+  assert.deepEqual(log.filter(l=>l.includes(':')),['one:claude','one:codex','two:codex'])
+  assert.deepEqual(result.tasks[0].failover,{from:'claude',reason:'quota'})
+  assert.deepEqual(result.tasks[0].runs.map(r=>[r.provider,r.status]),[['claude','failed'],['codex','done']])
+  assert.equal(events.filter(e=>e.phase==='failover').length,1)
+  assert.equal((await call(['resume',result.id])).attempts,3)
+})
+
+test('failover stops after both providers, and never follows edits or a timeout',async t=>{
+  const tasks = [part('one','tests/test_time.gd')]
+  const partial = (_,__,dir)=>{ writeFileSync(join(dir,'tests/test_time.gd'),'# half\n'); return 'failed' }
+  for (const [worker,state,count] of [[()=>'failed','retry',2],[()=>'launch-error','retry',2],[()=>'timeout','blocked',1],[partial,'blocked',1]]) {
+    const {call} = managedFixture(t)
+    const log = []
+    const result = await call([...managerGoal,'--execute'],crew({tasks,routes:toClaude,log,worker}))
+    assert.equal(result.result,state)
+    assert.equal(log.length,count)
+  }
+  const {call} = managedFixture(t)
+  assert.equal((await call([...managerGoal,'--execute','--max-attempts','1'],crew({tasks,worker:()=>'failed'}))).attempts,1)
+})
+
+test('a stopped task is set aside while independent tasks go on',async t=>{
+  const {call,git,local,base} = managedFixture(t)
+  const tasks = [part('one','tests/test_time.gd'),part('two','tests/test_two.gd',['one']),part('three','tests/test_three.gd')]
+  const log = []
+  const result = await call([...managerGoal,'--execute'],crew({tasks,log,review:id=>id!=='one'}))
+  assert.equal(result.result,'partial')
+  assert.deepEqual(result.tasks.map(x=>[x.id,x.status]),[['one','blocked'],['two','pending'],['three','done']])
+  assert.ok(!log.some(l=>l.startsWith('two:')))
+  const dir = join(local,'blocked',result.id,'one')
+  assert.match(readFileSync(join(dir,'files/tests/test_time.gd'),'utf8'),/^# one/)
+  assert.match(readFileSync(join(dir,'changes.patch'),'utf8'),/\+# one/)
+  assert.deepEqual(git(['diff','--name-only',base,result.branch]).trim().split('\n'),['tests/test_three.gd'])
+  assert.equal(git(['status','--porcelain'],result.worktree).trim(),'')
+  const report = await call(['diagnose',result.id])
+  assert.deepEqual([report.state,report.task,report.stage,report.setAside],['partial','one','manager',`local/blocked/${result.id}/one`])
+  assert.equal((await call(['resume',result.id,'--execute'])).result,'partial')
+  assert.deepEqual((await call(['history'])).skipped,[])
+  const file = join(local,'queues',result.id+'.json')
+  const queue = JSON.parse(readFileSync(file,'utf8'))
+  queue.results.one.aside = '../elsewhere'
+  writeFileSync(file,JSON.stringify(queue))
+  await assert.rejects(call(['resume',result.id]),/set-aside|progress/)
+})
+
+test('a new file from a stopped task is copied before it is removed, and other failures still stop',async t=>{
+  const tasks = [part('one','tests/test_time.gd'),part('two','tests/test_new.gd'),part('three','tests/test_three.gd')]
+  const first = managedFixture(t)
+  const result = await first.call([...managerGoal,'--execute'],crew({tasks,review:id=>id!=='two'}))
+  assert.equal(result.result,'partial')
+  assert.match(readFileSync(join(first.local,'blocked',result.id,'two/files/tests/test_new.gd'),'utf8'),/^# two/)
+  assert.equal(existsSync(join(result.worktree,'tests/test_new.gd')),false)
+  const second = managedFixture(t)
+  const stray = await second.call([...managerGoal,'--execute'],crew({tasks,worker:(id,_,dir)=>{ writeFileSync(join(dir,'stray.txt'),'x') }}))
+  assert.equal(stray.result,'blocked')
+  assert.equal(existsSync(join(stray.worktree,'stray.txt')),true)
+  assert.equal(existsSync(join(second.local,'blocked')),false)
+})
+
+test('set-aside works in a folder with a non-ASCII name',t=>{
+  const parent = mkdtempSync(join(tmpdir(),'aside-'))
+  t.after(()=>rmSync(parent,{recursive:true,force:true}))
+  const cwd = join(parent,'\u00d6mer'), dir = join(parent,'out')
+  mkdirSync(cwd)
+  for (const args of [['init','-b','main'],['config','user.name','Mock'],['config','user.email','mock@example.org']]) gitCommand(cwd,args)
+  writeFileSync(join(cwd,'old.gd'),'# old\n')
+  gitCommand(cwd,['add','.'])
+  gitCommand(cwd,['commit','-m','Mock'])
+  writeFileSync(join(cwd,'old.gd'),'# edited\n')
+  writeFileSync(join(cwd,'new.gd'),'# new\n')
+  setAside(gitCommand,cwd,{files:['old.gd','new.gd'],maxChangedFiles:2},dir)
+  assert.equal(existsSync(join(cwd,'new.gd')),false)
+  assert.equal(readFileSync(join(cwd,'old.gd'),'utf8').trim(),'# old')
+  assert.equal(readFileSync(join(dir,'files/new.gd'),'utf8'),'# new\n')
+  assert.equal(readFileSync(join(dir,'files/old.gd'),'utf8'),'# edited\n')
+})
+
+test('the uid Godot creates for a new script is committed with it; any other new file blocks',async t=>{
+  const tasks = [part('one','tests/test_new.gd'),part('two','tests/test_time.gd')]
+  for (const [path,text,state] of [['tests/test_new.gd.uid','uid://b3x\n','success'],
+    ['tests/test_new.gd.uid','anything else\n','blocked'],['tests/other.gd.uid','uid://b3x\n','blocked']]) {
+    const {call,git,base} = managedFixture(t)
+    const fake = crew({tasks})
+    const result = await call([...managerGoal,'--execute'],async (dir,command,...rest)=>{
+      if (command[1].includes('--import')) writeFileSync(join(dir,path),text)
+      return fake(dir,command,...rest)
+    })
+    assert.equal(result.result,state,JSON.stringify(result.stop))
+    if (state === 'success') assert.deepEqual(git(['diff','--name-only',base,result.branch]).trim().split('\n'),
+      ['tests/test_new.gd','tests/test_new.gd.uid','tests/test_time.gd'])
+  }
+})
+
+test('the final check repeats earlier tests on the last commit',async t=>{
+  const tasks = [part('one','tests/test_time.gd'),part('two','tests/test_two.gd')]
+  const good = managedFixture(t), log = []
+  const result = await good.call([...managerGoal,'--execute'],crew({tasks,log}))
+  assert.equal(result.result,'success',JSON.stringify(result.stop))
+  assert.deepEqual(log.filter(l=>!l.includes(':')),['test_one','test_two','test_one'])
+  assert.deepEqual([result.finalCheck.result,result.finalCheck.head],['success',result.head])
+  await good.call(['resume',result.id,'--execute'])
+  const bad = managedFixture(t)
+  const broken = await bad.call([...managerGoal,'--execute'],crew({tasks,gut:(s,l)=>s!=='test_one' || !l.includes('test_two')}))
+  assert.equal(broken.result,'blocked')
+  assert.match(broken.stop.message,/Final check failed: test_one/)
+  assert.ok(broken.tasks.every(x=>x.status==='done'))
+  assert.equal((await bad.call(['diagnose',broken.id])).stage,'final-check')
+  await assert.rejects(bad.call(['resume',broken.id,'--execute']),/blocked/)
 })
 
 test('a second failure, an unchanged correction and short budgets still block',async t=>{

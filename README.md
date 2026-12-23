@@ -9,8 +9,8 @@ Give it a goal in one sentence. A manager model splits it into small tasks, chea
 1. **Plan.** The manager returns a list of tasks with exact files, tests and a proposed model for each.
 2. **Work.** One worker at a time edits only the files its task names. Simple tasks go to the cheapest model.
 3. **Check.** The orchestrator checks the scope, imports the project in Godot and runs the task's GUT tests.
-4. **Review.** The manager reads the diff. A real defect goes back to the worker once for correction.
-5. **Commit.** Accepted work is committed to an `ai-goal/<queue-id>` branch. Your own branch is never changed, merged or pushed.
+4. **Review.** The manager reads the diff. A real defect goes back to the worker once for correction. A task that still fails is set aside, and independent tasks go on.
+5. **Commit.** Accepted work is committed to an `ai-goal/<queue-id>` branch. At the end, the tests of all tasks run again together. Your own branch is never changed, merged or pushed.
 
 The models only write text and scoped edits. The orchestrator itself runs Git, Godot and the tests.
 
@@ -60,7 +60,7 @@ node cli.mjs projects
 node cli.mjs health
 ```
 
-**5. Run your first goal.** Commit your own changes first, because planning needs a clean checkout.
+**5. Run your first goal.** Commit your own changes first, including the `.gd.uid` files Godot creates, because planning needs a clean checkout.
 
 ```powershell
 # Plan only, then read the tasks it saved

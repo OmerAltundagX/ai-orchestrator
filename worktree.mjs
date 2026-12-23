@@ -2,8 +2,8 @@ import { mkdtempSync as makeHookDir, rmSync as removeHookDir } from 'node:fs'
 import { tmpdir as hookTempRoot } from 'node:os'
 import { join as hookPathJoin } from 'node:path'
 import { spawnSync } from 'node:child_process'
-import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
 import { check } from './plan.mjs'
 import { git } from './process.mjs'
 
@@ -93,19 +93,50 @@ export function safeFile(cwd, file, optional = false) {
   }
 }
 
+// Godot's import writes script.gd.uid beside every new script. It belongs to the scoped script, so
+// it is committed with it and does not count as a changed file. Its content must be a plain UID.
+export function scriptUid(task, path) {
+  return path.endsWith('.gd.uid') && task.files.includes(path.slice(0, -4)) && !task.files.includes(path)
+}
+
 export function inspectEdits(gitRun, cwd, task, validation = false) {
   const files = []
   for (const entry of gitStatus(gitRun, cwd, true)) {
     const code = entry.slice(0, 2)
     const path = entry.slice(3)
     if (validation && code === '!!' && ['.godot/', '.test-output/'].includes(path)) continue
-    check([' M', '??'].includes(code) && task.files.includes(path),
+    const uid = code === '??' && scriptUid(task, path)
+    check(uid || ([' M', '??'].includes(code) && task.files.includes(path)),
       'Unexpected Git change. Inspect the worktree manually.')
     safeFile(cwd, path)
+    if (uid) check(/^uid:\/\/[a-z0-9]{1,32}\r?\n?$/.test(readFileSync(join(cwd, path), 'utf8')),
+      'Unexpected Git change. Inspect the worktree manually.')
     files.push(path)
   }
-  check(files.length <= task.maxChangedFiles, 'Changed-file limit exceeded')
+  check(files.filter(path => !scriptUid(task, path)).length <= task.maxChangedFiles, 'Changed-file limit exceeded')
   return files.sort()
+}
+
+// Copies a stopped task's scoped edits to `dir` and returns the worktree to HEAD, so independent
+// tasks can go on. Nothing is reverted before every copy is verified.
+export function setAside(gitRun, cwd, task, dir) {
+  const files = inspectEdits(gitRun, cwd, task, true)
+  check(!existsSync(dir), 'Unexpected set-aside directory')
+  mkdirSync(dir, {recursive:true})
+  const literal = file => `:(literal)${file}`
+  const tracked = files.length ? gitRun(cwd, ['ls-files', '-z', '--', ...files.map(literal)]).split('\0').filter(Boolean) : []
+  if (tracked.length) writeFileSync(join(dir, 'changes.patch'),
+    gitRun(cwd, ['diff', '--no-ext-diff', '--no-textconv', 'HEAD', '--', ...tracked.map(literal)]), {flag:'wx'})
+  for (const file of files) {
+    const copy = join(dir, 'files', file)
+    mkdirSync(dirname(copy), {recursive:true})
+    copyFileSync(join(cwd, file), copy, constants.COPYFILE_EXCL)
+    check(readFileSync(copy).equals(readFileSync(join(cwd, file))), 'Could not copy a stopped edit')
+  }
+  if (tracked.length) gitRun(cwd, ['checkout', 'HEAD', '--', ...tracked.map(literal)])
+  // Not rmSync: on Windows, Node 24 silently deletes nothing when the path has a non-ASCII letter.
+  for (const file of files) if (!tracked.includes(file)) unlinkSync(join(cwd, file))
+  check(!inspectEdits(gitRun, cwd, {...task, files:[]}, true).length, 'Worktree must be clean')
 }
 
 export function checkpoint(gitRun, cwd, task, files, parent) {

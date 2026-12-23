@@ -146,8 +146,10 @@ export function managerModels(config, env = process.env) {
 // capped at one tier above it; without a reason the estimate applies. Code also requires an
 // eligible subscription and keeps the rolling provider workload within balanceLimit units.
 export const balanceLimit = 16
-export function routeTask(task, {config, log, env}, proposal) {
+// `down` lists providers whose worker already failed to run in this session.
+export function routeTask(task, {config, log, env, down = []}, proposal) {
   const effective = workerConfig(config, dirname(log))
+  for (const provider of down) effective[provider] = {...effective[provider], economic:null, standard:null, powerful:null}
   const history = recentAttempts(log)
   const run = (tier, only) => plan(task.instruction, effective, history, tier, env, false, task.files, only)
   const rule = run()
