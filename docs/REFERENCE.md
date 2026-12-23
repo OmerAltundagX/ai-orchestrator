@@ -91,7 +91,7 @@ node $cli goal 'Fix the spelling typo in the project README' --execute
 
 Plans have exact file paths, scoped change limits, task IDs, dependencies, a risk level, and up to three targeted GUT selectors per task. The validator orders prerequisites first and rejects cycles, missing dependencies, unsafe paths, unexpected fields, and out-of-budget plans. Routine tasks and low-risk edits run with `--execute`. Uncertain scope, sensitive paths, and model-declared high risk pause for approval. Deletion, publication, Git integration, dependencies, and major architectural changes stay manual. The autonomous allowlist covers the project's editable text sources (see Projects). It excludes assets, addons, tools, project settings, and agent instructions.
 
-A goal defaults to six planned tasks and eight worker or validation-only attempts. The respective maxima are 16 and 32. Planning is independently capped at two launches. Each admitted attempt is written before work starts. Progress events go to stderr and the final structured report goes to stdout. An approval pause, failed run, or exhausted budget exits nonzero.
+A goal defaults to six planned tasks and eight worker or validation-only attempts. The respective maxima are 16 and 32. Planning is independently capped at two launches. Each admitted attempt is written before work starts. Progress events go to stderr and the final structured report goes to stdout. At a terminal, both are shown as short text. Piped output and `--json` keep the JSON. An approval pause, failed run, or exhausted budget exits nonzero.
 
 ## Manager loop (Astra)
 
@@ -124,6 +124,7 @@ These commands return JSON, reject execution flags, leave queues and locks intac
 | `node $cli health` | Checks the selected project: Git status, Git LFS (only when used), lock, CLI overrides, `project.godot`, the Godot console, GUT, the visual script and Git Bash (only when configured), worker CLIs and scheduling. Exit 1 means attention is needed. A dirty checkout prevents new queues. |
 | `node $cli projects` | Registered projects, the default, and what each one provides. |
 | `node $cli quota` | Shows manual remaining percentages, provider blockers, configured worker tiers, worker and planner counts, estimated units and current routing by tier. |
+| `node $cli summary $id` | Prints a short text for a saved queue: task results, set-aside changes, tokens, budgets and the next step. |
 | `node $cli diagnose $id` | Validates a saved queue and reports its state, available failure evidence and next inspection step. `preserved` says whether the queue's worktree (`null` if it was never created) and branch still exist, and the advice follows it after cleanup. Reading a report never retries work. |
 | `node $cli history` | Task outcomes, attempts newest first and model performance by provider and category. |
 | `node $cli workers` | CLI dashboard with provider blockers, current tier routes, outstanding tasks, ten recent attempts and performance. |

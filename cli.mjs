@@ -9,6 +9,7 @@ import { gitCommand } from './worktree.mjs'
 import { health, quota, diagnose } from './monitor.mjs'
 import { history } from './history.mjs'
 import { describeProjects, directProject, loadProjects, selectProject, toolsFor } from './project.mjs'
+import { isQueueReport, progressLine, summaryFor } from './summary.mjs'
 
 const home = join(import.meta.dirname, 'local')
 
@@ -30,9 +31,9 @@ export async function main(argv, cwd, execute = run, env = process.env, adapters
   const findProject = name => registry ? selectProject(registry, name) : directProject(cwd)
   const project = findProject(values.project)
   const {project:_selected, ...options} = values
-  if (['health','quota','diagnose','history','workers'].includes(action)) {
-    check(!Object.keys(options).length && positionals.length === (action === 'diagnose' ? 2 : 1) &&
-      (values.project === undefined || ['health','diagnose'].includes(action)))
+  if (['health','quota','diagnose','summary','history','workers'].includes(action)) {
+    check(!Object.keys(options).length && positionals.length === (['diagnose','summary'].includes(action) ? 2 : 1) &&
+      (values.project === undefined || ['health','diagnose','summary'].includes(action)))
     if (action === 'health') return health(project, local, env, adapters)
     if (action === 'quota') return quota(local, env)
     if (action === 'history') return history(project,local,findProject)
@@ -44,6 +45,7 @@ export async function main(argv, cwd, execute = run, env = process.env, adapters
         outstanding:tasks.filter(t=>t.status !== 'done'),recent:runs.slice(0,10)}
     }
     const report = await goalCommand({action:'resume', arg, values:options, project, findProject, local, execute, env})
+    if (action === 'summary') return {action, dryRun:true, id:report.id, text:summaryFor(report, local)}
     // Operators may clean up worktrees and branches; report what is still there.
     const gitRun = adapters.gitRun ?? gitCommand
     const root = (report.project ? findProject(report.project) : project).root
@@ -106,8 +108,14 @@ export async function main(argv, cwd, execute = run, env = process.env, adapters
 if (import.meta.main) {
   try {
     check(process.versions.node.startsWith('24.'),'Use Node.js 24')
-    const report = await main(process.argv.slice(2))
-    console.log(JSON.stringify(report,null,2))
+    // People at a terminal get text; pipes, scripts and --json get the full report.
+    const argv = process.argv.slice(2).filter(arg => arg !== '--json')
+    const readable = process.stdout.isTTY === true && argv.length === process.argv.length - 2
+    const progress = event => { const line = progressLine(event); if (line) console.error(line) }
+    const report = await main(argv, undefined, undefined, undefined, readable ? {progress} : {})
+    if (report.action === 'summary') console.log(argv.length === process.argv.length - 2 ? report.text : JSON.stringify(report,null,2))
+    else if (readable && isQueueReport(report)) console.log('\n' + summaryFor(report, home))
+    else console.log(JSON.stringify(report,null,2))
     if (report.result && !['success','preview','prepared'].includes(report.result)) process.exitCode = 1
   } catch (error) {
     console.error(error.constructor === Error && !error.code ? error.message : 'Invalid input, configuration, history or filesystem access')

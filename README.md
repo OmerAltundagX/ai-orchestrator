@@ -66,11 +66,11 @@ node cli.mjs health
 # Plan only, then read the tasks it saved
 node cli.mjs manage 'Add a regression test for the time rules' --prepare
 
-# Run the plan, using the "id" from the output
+# Run the plan, using the queue ID from the output
 node cli.mjs resume <queue-id> --execute
 ```
 
-The report names the branch and worktree. Review them and merge yourself when you are happy.
+It ends with a short summary: what is done, what was set aside, the tokens used and the command that shows the changes. Review them and merge yourself when you are happy. Add `--json` for the full report.
 
 ## Common commands
 
@@ -78,6 +78,7 @@ The report names the branch and worktree. Review them and merge yourself when yo
 | --- | --- |
 | `manage '<goal>'` | Preview. Add `--prepare` to plan, or `--execute` to plan and run. |
 | `resume <queue-id>` | Show a saved plan. Add `--execute` to run or continue it. |
+| `summary <queue-id>` | Show the result, token use and next step in a few lines. |
 | `diagnose <queue-id>` | Explain why a queue stopped and what to inspect. |
 | `health` | Check the project, tools and settings. |
 | `quota`, `workers`, `history` | Show estimated use, worker status and past results. |

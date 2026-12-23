@@ -7,6 +7,7 @@ import { PassThrough } from 'node:stream'
 import { main } from './cli.mjs'
 import { verifyImport, gutOutputErrors, embeddedFiles } from './goal.mjs'
 import { unwrap, runAi, measured } from './usage.mjs'
+import { isQueueReport, progressLine } from './summary.mjs'
 import { plan, classify, modelLevel } from './plan.mjs'
 import { collectContext, contextBlock, contextPathOk, limits, goalTerms } from './context.mjs'
 import { failureReason } from './failure.mjs'
@@ -1027,6 +1028,35 @@ test('set-aside works in a folder with a non-ASCII name',t=>{
   assert.equal(readFileSync(join(cwd,'old.gd'),'utf8').trim(),'# old')
   assert.equal(readFileSync(join(dir,'files/new.gd'),'utf8'),'# new\n')
   assert.equal(readFileSync(join(dir,'files/old.gd'),'utf8'),'# edited\n')
+})
+
+test('summary says what is done, set aside and skipped, with tokens and the next step',async t=>{
+  const {call,local} = managedFixture(t)
+  const tasks = [part('one','tests/test_time.gd'),part('two','tests/test_two.gd',['one']),part('three','tests/test_three.gd')]
+  const result = await call([...managerGoal,'--execute'],crew({tasks,review:id=>id!=='one'}))
+  writeFileSync(join(local,'history.jsonl'),readFileSync(join(local,'history.jsonl'),'utf8')+
+    [[result.id,1200,200,30],['other',9,9,9]].map(([id,input,cached,output])=>JSON.stringify({action:'usage',id,input,cached,output})).join('\n')+'\n')
+  const {text} = await call(['summary',result.id])
+  assert.match(text,/^PARTIAL: 1 of 3 tasks done/)
+  assert.match(text,/set aside  one\n +Manager rejected the change: Wrong value in one\n +Changes saved in local\/blocked\//)
+  assert.match(text,/skipped    two  \(needs one\)/)
+  assert.match(text,/done       three  \(mock; 1 test passed\)/)
+  assert.match(text,/Tokens: 1,200 in \(200 cached\), 30 out, 1 AI call\n/)
+  assert.match(text,/git -C ".*" diff [a-f0-9]{12} [a-f0-9]{12}/)
+  assert.ok(isQueueReport(result) && !isQueueReport({action:'quota'}))
+  await assert.rejects(call(['summary']))
+  await assert.rejects(call(['summary',result.id,'--execute']))
+})
+
+test('summary of a saved plan and of an approval pause gives the exact command',async t=>{
+  const {call} = managedFixture(t)
+  const fake = team({plan:{tasks:[{...doc,risk:'high'}]}})
+  const saved = await call([...managerGoal,'--prepare'],fake)
+  assert.match((await call(['summary',saved.id])).text,new RegExp(`PENDING: 0 of 1 task done[^]*README.md; high risk, needs your approval[^]*resume ${saved.id} --execute$`))
+  await call(['resume',saved.id,'--execute'],fake)
+  assert.match((await call(['summary',saved.id])).text,new RegExp(`^APPROVAL[^]*--approve-task docs$`))
+  assert.equal(progressLine({phase:'running',task:'docs',model:'mock'}),'docs: working with mock')
+  assert.equal(progressLine({phase:'context'}),null)
 })
 
 test('the uid Godot creates for a new script is committed with it; any other new file blocks',async t=>{
