@@ -835,7 +835,7 @@ test('manager plans, routes within caps, approves high risk and reviews before e
   assert.deepEqual(calls.map(c=>c.purpose),['plan','worker','review','worker','review'])
   assert.deepEqual(calls.filter(c=>c.purpose==='worker').map(c=>c.provider),['codex','claude'])
   assert.ok(calls[0].prompt.includes('test rules'))
-  assert.ok(calls[0].prompt.includes('decide on an approval for every task'))
+  assert.ok(calls[0].prompt.replace(/\s+/g,' ').includes('decide on an approval for every task that changes a file'))
   assert.ok(calls[2].prompt.includes('+corrected'))
   const [docs,reg] = result.tasks
   assert.deepEqual(docs.runs[0].route.adjusted,['tier-capped'])

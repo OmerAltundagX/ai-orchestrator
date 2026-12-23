@@ -105,8 +105,9 @@ Without one, the orchestrator uses its own estimate. Omit "reason" for economic.
 estimated units: claude ${units.claude}, codex ${units.codex}. The orchestrator may cap or change a route.
 
 Approvals: tasks touching autoload, scenes, saves, settings, controls, translations or broad behaviour are high risk.
-The orchestrator also raises most tasks that change a game script to high risk, whatever risk you return, and a high-risk
-task without an approval stops the run. So decide on an approval for every task that changes anything but docs or tests.
+The orchestrator also raises many tasks to high risk, whatever risk you return: most script changes, and even docs or test
+edits it cannot recognize as minor. A high-risk task without an approval stops the run. So decide on an approval for every
+task that changes a file, docs and tests included.
 Approve one only after checking it is scoped, reversible on its isolated branch and covered by targeted GUT.
 Omit a task from approvals to leave it for the human. Destructive, publishing, dependency and Git integration work is never approvable.`
 }
