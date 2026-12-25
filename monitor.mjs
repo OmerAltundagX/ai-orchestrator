@@ -66,8 +66,7 @@ export function health(project, local, env, {gitRun=gitCommand, isFile=path=>sta
   }
   probe('lock',()=>!existsSync(join(local,'lock')),'Check for active jobs before inspecting the lock.')
   let changes
-  if (probe('git',()=>{ changes = gitStatus(gitRun,root); return true },'Check Git and repository access.'))
-    probe('checkout',()=>!changes.length,'Inspect Git status. New queues require a clean checkout.')
+  probe('git',()=>{ changes = gitStatus(gitRun,root); return true },'Check Git and repository access.')
   if (usesLfs(root)) probe('lfs',()=>gitRun(root,['lfs','version']).includes('git-lfs'),'Check Git LFS installation.')
   probe('settings',()=>{ verifyAiSettings(root); return true },'Review project CLI or MCP overrides.')
   probe('project',()=>isFile(join(root,'project.godot')),'The project root must contain project.godot.')
@@ -90,8 +89,8 @@ export function health(project, local, env, {gitRun=gitCommand, isFile=path=>sta
     routes = quota(local,env).routes
     return Object.values(routes).some(Boolean)
   },'Check local configuration, history and quota blockers.')
-  return {action:'health',dryRun:true,project:project.name,root,result:issues.length?'attention':'success',issues,routes,
-    note:'Offline checks only. Sign-in, available assets and live limits are unverified.'}
+  return {action:'health',dryRun:true,project:project.name,root,result:issues.length?'attention':'success',issues,uncommitted:changes?.length ?? null,routes,
+    note:'Offline checks only. New queues start from the last commit; uncommitted files are not part of them. Sign-in, available assets and live limits are unverified.'}
 }
 
 const hints = {

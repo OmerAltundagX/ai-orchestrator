@@ -12,8 +12,8 @@ import { parseReply, sanitize } from './sanitize.mjs'
 import { runAi } from './usage.mjs'
 import { readWeeklyLimit, validation, worker } from './process.mjs'
 import { toolsFor } from './project.mjs'
-import { checkpoint, createWorktree, scriptUid, setAside, gitCommand, gitStatus, inspectEdits, objectId,
-  safeFile, verifyAiSettings, verifyRepository, worktreePath } from './worktree.mjs'
+import { byproduct, checkpoint, createWorktree, discardWorktree, setAside, gitCommand, gitStatus, inspectEdits, objectId,
+  safeFile, translationOutput, verifyAiSettings, verifyRepository, worktreePath } from './worktree.mjs'
 
 const queueId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
 const same = (left, right) => JSON.stringify(left) === JSON.stringify(right)
@@ -310,17 +310,21 @@ async function validateTask(cwd, task, queue, result, execute, gitRun, save, too
   if (!files.length && task.files.length) throw fixable('worker', 'Worker produced no scoped edits',
     'The earlier attempt reported completion, but no file in scope was changed. Make the edits.')
   let hashes = fingerprint(cwd, files)
+  // In a correction round the compiled translations of the first import are here already. The next
+  // import writes them again, so they are neither reviewed nor expected to stay the same.
+  const edits = files.filter(path => !translationOutput(task, path))
   if (files.length) {
-    result.review = reviewChanges(gitRun,cwd,files)
+    result.review = reviewChanges(gitRun, cwd, edits)
     settle(result.review.passed, 'Automatic review blocked scoped edits')
   }
   if (task.gut.length) {
     const fresh = !queue.generated
     queue.generated = true
     save()
+    const before = fingerprint(cwd, edits)
     await verifyImport(cwd,result,execute,fresh,save,tools)
     const imported = inspectEdits(gitRun,cwd,task,true)
-    check(same(files, imported.filter(path => files.includes(path) || !scriptUid(task, path))) && same(hashes,fingerprint(cwd,files)),
+    check(same(edits, imported.filter(path => edits.includes(path) || !byproduct(task, path))) && same(before, fingerprint(cwd, edits)),
       'Validation changed scoped files during import')
     files = imported
     hashes = fingerprint(cwd, files)
@@ -410,37 +414,63 @@ export async function goalCommand({action, arg, values, project, findProject = (
       const planner = selection(arg, settings, 'economic', true)
       return {dryRun:true, action, planner, maxTasks, maxAttempts, next:'Use --prepare to save a plan for review'}
     }
-    check(!gitStatus(gitRun, root).length, 'Planning requires a clean source checkout')
+    // The project may hold unfinished work: the queue is based on the last commit and never reads it.
+    const uncommitted = gitStatus(gitRun, root).map(entry => entry.slice(3))
+    if (uncommitted.length) progress({phase:'uncommitted', files:uncommitted.length})
     const base = gitRun(root, ['rev-parse', 'HEAD']).trim()
     check(objectId.test(base), 'Invalid source commit')
     verifyRepository(gitRun, root, null, base)
     let managed
     let tasks = submitted
-    if (!direct) { await refreshLimits(); fresh = true }
-    if (managing) {
-      managed = {calls:0, maxCalls, routes:{}, approvals:{}}
-      const spend = () => { check(managed.calls < managed.maxCalls, 'Manager call budget exhausted'); managed.calls++ }
-      verifyAiSettings(root)
-      const context = collectContext(arg, trackedFiles(gitRun, root), root)
-      progress({phase:'context', files:context.files.map(file => file.path), bytes:context.totalBytes, skipped:context.skipped})
-      const reply = await askManager({settings, execute, cwd:root, purpose:'plan', id, progress, spend,
-        prompt:managerPlanPrompt(arg, maxTasks, context, {root, log:settings.log, config:settings.config})})
-      let decided
-      try { decided = readManagerPlan(reply.reply, maxTasks, arg, project) }
-      catch (error) { throw Error(error.message + (reply.reply === undefined ? '. Response: ' + reply.sample : '')) }
-      tasks = decided.tasks
-      Object.assign(managed, {routes:decided.routes, approvals:decided.approvals})
+    const branch = `ai-goal/${id}`
+    // Plan in the queue's own worktree, so a checkout with unfinished or changing work cannot mislead
+    // the planner. A plan that is only prepared from a clean checkout needs no worktree yet.
+    const isolated = !direct && (values.execute || uncommitted.length > 0)
+    const source = isolated ? cwd : root
+    const unchanged = () => {
+      verifyRepository(gitRun, source, isolated ? branch : null, base, root)
+      check(!gitStatus(gitRun, source).length, isolated ? 'Planning changed files' : 'Source checkout changed during planning')
     }
-    tasks ??= await decompose(root, arg, maxTasks, settings, execute, progress, gitRun, project)
-    verifyRepository(gitRun, root, null, base)
-    check(!gitStatus(gitRun, root).length, 'Source checkout changed during planning')
-    queue = {version:1, id, project:{name:project.name, root:project.root}, branch:`ai-goal/${id}`, base, head:base, worktree:false,
+    if (!direct) {
+      verifyAiSettings(root)
+      await refreshLimits()
+      fresh = true
+    }
+    if (isolated) {
+      check(!existsSync(cwd), 'Unexpected worktree directory')
+      mkdirSync(join(local, 'worktrees'), {recursive:true})
+      createWorktree(gitRun, root, cwd, branch, base)
+    }
+    try {
+      if (managing) {
+        managed = {calls:0, maxCalls, routes:{}, approvals:{}}
+        const spend = () => { check(managed.calls < managed.maxCalls, 'Manager call budget exhausted'); managed.calls++ }
+        verifyAiSettings(source)
+        const context = collectContext(arg, trackedFiles(gitRun, source), source)
+        progress({phase:'context', files:context.files.map(file => file.path), bytes:context.totalBytes, skipped:context.skipped})
+        const reply = await askManager({settings, execute, cwd:source, purpose:'plan', id, progress, spend,
+          prompt:managerPlanPrompt(arg, maxTasks, context, {root:source, log:settings.log, config:settings.config})})
+        let decided
+        try { decided = readManagerPlan(reply.reply, maxTasks, arg, project) }
+        catch (error) { throw Error(error.message + (reply.reply === undefined ? '. Response: ' + reply.sample : '')) }
+        tasks = decided.tasks
+        Object.assign(managed, {routes:decided.routes, approvals:decided.approvals})
+      }
+      tasks ??= await decompose(source, arg, maxTasks, settings, execute, progress, gitRun, project)
+      if (!direct) unchanged()
+    } catch (error) {
+      if (isolated) try { discardWorktree(gitRun, root, cwd, branch) } catch {}
+      throw error
+    }
+    const overlap = [...new Set(tasks.flatMap(task => task.files))].filter(file => uncommitted.includes(file))
+    if (overlap.length) progress({phase:'overlap', files:overlap})
+    queue = {version:1, id, project:{name:project.name, root:project.root}, branch, base, head:base, worktree:isolated,
       generated:false, maxTasks, maxAttempts, attempts:0, tasks, results:Object.create(null),
       ...(managed ? {managed} : {})}
     mkdirSync(dir, {recursive:true})
     save()
     progress({phase:'planned', id, tasks:tasks.length})
-    if (!values.execute) return report(queue, 'prepared', true)
+    if (!values.execute) return report(queue, 'prepared', true, cwd)
   }
 
   let stuck = stuckTasks(queue)
@@ -565,7 +595,8 @@ export async function goalCommand({action, arg, values, project, findProject = (
             const spend = () => { check(queue.managed.calls < queue.managed.maxCalls, 'Manager call budget exhausted'); queue.managed.calls++; save() }
             const reviewed = fingerprint(cwd, files)
             const {model, reply, sample} = await askManager({settings, execute, cwd, purpose:'review', id, progress, spend,
-              prompt:managerReviewPrompt(task, result, reviewEvidence(gitRun, cwd, files), correction?.feedback)})
+              prompt:managerReviewPrompt(task, result, reviewEvidence(gitRun, cwd,
+                files.filter(path => !translationOutput(task, path))), correction?.feedback)})
             try { result.managerReview = {model, ...readReview(reply)} }
             catch (error) { result.managerResponseSample = sample; save(); throw error }
             save()

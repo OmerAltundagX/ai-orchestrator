@@ -87,7 +87,7 @@ node $cli resume $id --execute --approve-task '<task-id>'
 node $cli goal 'Fix the spelling typo in the project README' --execute
 ```
 
-`--prepare` runs the planner, uses subscription capacity, and writes an ignored local queue. Both planning modes that contact Codex require a clean source checkout. The bare `goal` command launches no processes. `task` remains available as a worker-model preview. Use `goal` for AI execution.
+`--prepare` runs the planner, uses subscription capacity, and writes an ignored local queue. The project may contain uncommitted work. A queue always starts from the last commit: planning reads that commit in the queue's own worktree, and your files are neither read nor changed. Progress output says how many uncommitted files were left out and names any that the plan also wants to edit, because merging those may conflict. Only `--prepare` from a clean checkout plans in the project itself and creates no worktree yet. If planning fails, its worktree and branch are removed. The bare `goal` command launches no processes. `task` remains available as a worker-model preview. Use `goal` for AI execution.
 
 Plans have exact file paths, scoped change limits, task IDs, dependencies, a risk level, and up to three targeted GUT selectors per task. The validator orders prerequisites first and rejects cycles, missing dependencies, unsafe paths, unexpected fields, and out-of-budget plans. Routine tasks and low-risk edits run with `--execute`. Uncertain scope, sensitive paths, and model-declared high risk pause for approval. Deletion, publication, Git integration, dependencies, and major architectural changes stay manual. The autonomous allowlist covers the project's editable text sources (see Projects). It excludes assets, addons, tools, project settings, and agent instructions.
 
@@ -121,7 +121,7 @@ These commands return JSON, reject execution flags, leave queues and locks intac
 
 | Command | Report |
 | --- | --- |
-| `node $cli health` | Checks the selected project: Git status, Git LFS (only when used), lock, CLI overrides, `project.godot`, the Godot console, GUT, the visual script and Git Bash (only when configured), worker CLIs and scheduling. Exit 1 means attention is needed. A dirty checkout prevents new queues. |
+| `node $cli health` | Checks the selected project: Git status, Git LFS (only when used), lock, CLI overrides, `project.godot`, the Godot console, GUT, the visual script and Git Bash (only when configured), worker CLIs and scheduling. Exit 1 means attention is needed. `uncommitted` counts files that new queues will not see. |
 | `node $cli projects` | Registered projects, the default, and what each one provides. |
 | `node $cli quota` | Shows the weekly limit left (`remainingSource` says live or manual), provider blockers, configured worker tiers, worker and planner counts, estimated units and current routing by tier. |
 | `node $cli summary $id` | Prints a short text for a saved queue: task results, set-aside changes, tokens, budgets and the next step. |
@@ -158,6 +158,8 @@ The first executing task creates a local `ai-goal/<queue-id>` branch and a workt
 When a queue has no more tasks to run, the GUT selectors of every task committed before the final commit run once more on that commit, after a fresh import. The result is in `finalCheck`. If one fails, the queue is `blocked`, `diagnose` reports `stage: final-check`, and the commits stay on the branch. This uses no AI.
 
 Godot creates a `.gd.uid` file beside each new script during import. It is committed with that script and does not count against the task's file limit. Commit the `.gd.uid` files of your existing scripts before the first goal, because any other new file stops the queue.
+
+Godot also compiles a translation CSV into `name.<locale>.translation` files beside it. When a task has the CSV in scope, these files are committed with it, do not count against the file limit and are left out of the manager's review, because they are binary. Workers and plans name only the CSV. Compiled files that the project ignores in Git stay uncommitted, and any other changed `.translation` file stops the queue.
 
 Validated edits receive scoped local commits. The controller creates only the goal branch and does not merge or push. To inspect the result, use the paths reported in the JSON.
 

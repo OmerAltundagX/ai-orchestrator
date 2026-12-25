@@ -104,6 +104,7 @@ Game development example:
 Documentation edits do NOT require GUT tests.
 Game development tasks require targeted GUT selectors.
 Use exact repository-relative paths and bounded file scopes.
+For new game text list the translation .csv only. Godot rebuilds its .translation files and the orchestrator commits them.
 Return only valid JSON without Markdown fences.
 
 Do not reject an ordinary task just because its worker needs

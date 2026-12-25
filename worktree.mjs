@@ -72,6 +72,12 @@ export function createWorktree(gitRun, root, cwd, branch, base) {
   check(!gitStatus(gitRun, cwd).length, 'New worktree is dirty')
 }
 
+// Undoes createWorktree when planning failed. Without --force Git keeps a worktree that has edits.
+export function discardWorktree(gitRun, root, cwd, branch) {
+  gitRun(root, ['worktree', 'remove', '--', cwd])
+  gitRun(root, ['branch', '-D', '--', branch])
+}
+
 export function gitStatus(gitRun, cwd, ignored = false) {
   return gitRun(cwd, ['status', '--porcelain=v1', '-z', '-uall', '--no-renames',
     '--ignore-submodules=none', ...(ignored ? ['--ignored=matching'] : [])]).split('\0').filter(Boolean)
@@ -99,21 +105,36 @@ export function scriptUid(task, path) {
   return path.endsWith('.gd.uid') && task.files.includes(path.slice(0, -4)) && !task.files.includes(path)
 }
 
+// The import also compiles a translation CSV into name.<locale>.translation beside it. With the CSV
+// in scope these files belong to it, as a .gd.uid belongs to its script. Godot writes them again
+// whenever their content is not its own, so a worker cannot slip anything in.
+export function translationOutput(task, path) {
+  const source = /^(.+)\.[A-Za-z]{2,3}(?:_[A-Za-z0-9]{2,8}){0,3}\.translation$/.exec(path)
+  return Boolean(source) && task.files.includes(source[1] + '.csv')
+}
+
+// Files the import writes for a scoped file. They are committed with it and not counted.
+export const byproduct = (task, path) => scriptUid(task, path) || translationOutput(task, path)
+
 export function inspectEdits(gitRun, cwd, task, validation = false) {
   const files = []
   for (const entry of gitStatus(gitRun, cwd, true)) {
     const code = entry.slice(0, 2)
     const path = entry.slice(3)
-    if (validation && code === '!!' && ['.godot/', '.test-output/'].includes(path)) continue
+    if (validation && code === '!!' && (['.godot/', '.test-output/'].includes(path) || path.endsWith('.translation'))) continue
     const uid = code === '??' && scriptUid(task, path)
-    check(uid || ([' M', '??'].includes(code) && task.files.includes(path)),
+    const translation = [' M', '??'].includes(code) && translationOutput(task, path)
+    check(uid || translation || ([' M', '??'].includes(code) && task.files.includes(path)),
       'Unexpected Git change. Inspect the worktree manually.')
     safeFile(cwd, path)
     if (uid) check(/^uid:\/\/[a-z0-9]{1,32}\r?\n?$/.test(readFileSync(join(cwd, path), 'utf8')),
       'Unexpected Git change. Inspect the worktree manually.')
+    // Godot's binary resource header, plain or compressed.
+    if (translation) check(['RSRC', 'RSCC'].includes(readFileSync(join(cwd, path)).toString('latin1', 0, 4)),
+      'Unexpected Git change. Inspect the worktree manually.')
     files.push(path)
   }
-  check(files.filter(path => !scriptUid(task, path)).length <= task.maxChangedFiles, 'Changed-file limit exceeded')
+  check(files.filter(path => !byproduct(task, path)).length <= task.maxChangedFiles, 'Changed-file limit exceeded')
   return files.sort()
 }
 

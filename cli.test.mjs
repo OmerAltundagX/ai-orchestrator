@@ -172,7 +172,7 @@ test('approval names one saved task and applies before a worker launches',async 
   const {call,planner} = fixture(t)
   const prepared = await call([...goal,'--execute'],planner([{...doc,risk:'high'},{...regression,risk:'high'}]))
   assert.equal(prepared.result,'approval')
-  assert.equal(prepared.worktree,null)
+  assert.ok(existsSync(prepared.worktree))
   await assert.rejects(call(['resume',prepared.id,'--execute','--approve-task','regression']),/next high-risk/)
   const result = await call(['resume',prepared.id,'--execute','--approve-task','docs'],async (dir,_,__,___,detail)=>{
     writeFileSync(join(dir,'README.md'),'fixed\n')
@@ -881,6 +881,7 @@ function correcting({reviews = [], gut = [], imports = [], texts = ['first\n','s
     return result
   }
 }
+const accept = {decision:'accept',reason:'Does the task'}
 const reject = {decision:'reject',reason:'Keep the word original'}
 const failing = '[Failed]: 1 expected 2\n= Run Summary\nTests 1\nPassing Tests 0\nFailing Tests 1\n'
 
@@ -1090,6 +1091,96 @@ test('the uid Godot creates for a new script is committed with it; any other new
     if (state === 'success') assert.deepEqual(git(['diff','--name-only',base,result.branch]).trim().split('\n'),
       ['tests/test_new.gd','tests/test_new.gd.uid','tests/test_time.gd'])
   }
+})
+
+test('a job starts from the last commit while the project holds unfinished work',async t=>{
+  const {call,git,cwd,base,events} = managedFixture(t)
+  writeFileSync(join(cwd,'README.md'),'half finished\n')
+  writeFileSync(join(cwd,'notes.txt'),'mine\n')
+  const mine = git(['status','--porcelain','-uall'])
+  const dirs = [], prompts = []
+  const fake = team({plan:{tasks:[doc]}})
+  const watch = async (dir,command,seconds,prompt,detail)=>{
+    if (isManager(prompt)) { dirs.push(dir); prompts.push(prompt) }
+    return fake(dir,command,seconds,prompt,detail)
+  }
+  const goalArgs = ['manage','Improve the README text']
+  const saved = await call([...goalArgs,'--prepare'],watch)
+  assert.equal(saved.result,'prepared')
+  assert.equal(dirs[0],saved.worktree)
+  assert.ok(prompts[0].includes('original') && !prompts[0].includes('half finished'))
+  assert.deepEqual(events.filter(e=>['uncommitted','overlap'].includes(e.phase)),
+    [{phase:'uncommitted',files:2},{phase:'overlap',files:['README.md']}])
+  const done = await call(['resume',saved.id,'--execute'],watch)
+  assert.equal(done.result,'success',JSON.stringify(done.stop))
+  assert.equal(git(['show',`${done.branch}:README.md`]),'corrected\n')
+  // The project itself is exactly as it was.
+  assert.equal(git(['status','--porcelain','-uall']),mine)
+  assert.equal(readFileSync(join(cwd,'README.md'),'utf8'),'half finished\n')
+  assert.equal(git(['rev-parse','HEAD']).trim(),base)
+  // More unfinished work during planning is no problem either.
+  const during = await call([...goalArgs,'--execute'],async (dir,...rest)=>{ writeFileSync(join(cwd,'more.txt'),'x\n'); return watch(dir,...rest) })
+  assert.equal(during.result,'success',JSON.stringify(during.stop))
+})
+
+test('failed planning removes its worktree, unless the planner changed something in it',async t=>{
+  const {call,git,cwd,local} = managedFixture(t)
+  writeFileSync(join(cwd,'notes.txt'),'mine\n')
+  const count = ()=>[git(['worktree','list','--porcelain']).split('worktree ').length-1,git(['branch','--list','ai-goal/*']).split('\n').filter(Boolean).length]
+  await assert.rejects(call([...managerGoal,'--prepare'],team({plan:{nonsense:true}})),/unusable plan/)
+  assert.deepEqual(count(),[1,1-1])
+  assert.equal(existsSync(join(local,'lock')),false)
+  const fake = team({plan:{tasks:[doc]}})
+  await assert.rejects(call([...managerGoal,'--prepare'],async (dir,...rest)=>{ writeFileSync(join(dir,'README.md'),'planner edit\n'); return fake(dir,...rest) }),
+    /Planning changed files/)
+  assert.deepEqual(count(),[2,1])
+})
+
+test('translations Godot compiles are committed with their CSV; any other one blocks',async t=>{
+  const csv = 'data/text/strings.csv', compiled = 'data/text/strings.en.translation'
+  const task = {id:'text',instruction:'Add one label text',dependsOn:[],files:[csv],maxChangedFiles:1,gut:['test_time'],risk:'routine'}
+  const plan = {tasks:[task],routes:{text:{provider:'claude',tier:'economic'}},approvals:{text:'Scoped text'}}
+  const start = (path,content,{reviews = [accept],ignore = false} = {})=>{
+    const f = managedFixture(t)
+    mkdirSync(join(f.cwd,'data/text'),{recursive:true})
+    writeFileSync(join(f.cwd,csv),'keys,en\nA,a\n')
+    if (ignore) writeFileSync(join(f.cwd,'.gitignore'),readFileSync(join(f.cwd,'.gitignore'),'utf8')+'*.translation\n')
+    else writeFileSync(join(f.cwd,compiled),'RSRC\0old')
+    f.git(['add','.']); f.git(['commit','-m','Add text'])
+    const base = f.git(['rev-parse','HEAD']).trim(), prompts = []
+    let round = 0
+    const fake = team({plan,review:()=>reviews[prompts.filter(p=>p.includes('reviewing one worker change')).length-1]})
+    const execute = async (dir,command,seconds,prompt,detail)=>{
+      if (isManager(prompt)) prompts.push(prompt)
+      const untouched = join(dir,'tests/test_time.gd'), bytes = readFileSync(untouched)
+      const result = await fake(dir,command,seconds,prompt,detail)
+      if (prompt && !isManager(prompt)) {
+        writeFileSync(untouched,bytes)
+        writeFileSync(join(dir,csv),`keys,en\nA,a\nB,b${++round}\n`)
+      }
+      if (command[1].includes('--import')) writeFileSync(join(dir,path),content+round)
+      return result
+    }
+    return {...f,base,prompts,run:()=>f.call([...managerGoal,'--execute'],execute)}
+  }
+  const names = (f,r)=>f.git(['diff','--name-only',f.base,r.branch]).trim().split('\n')
+  const good = start(compiled,'RSRC\0new')
+  const result = await good.run()
+  assert.equal(result.result,'success',JSON.stringify(result.stop))
+  assert.deepEqual(names(good,result),[csv,compiled])
+  assert.ok(good.prompts[0].includes('list the translation .csv only'))
+  assert.ok(good.prompts[1].includes('strings.csv') && !good.prompts[1].includes('.translation'))
+  // A new locale, a correction round, and a project that ignores compiled files.
+  const locale = start('data/text/strings.pt_BR.translation','RSCC\0new')
+  assert.deepEqual(names(locale,await locale.run()),[csv,'data/text/strings.pt_BR.translation'])
+  const corrected = start(compiled,'RSRC\0new',{reviews:[reject,accept]})
+  const second = await corrected.run()
+  assert.equal(second.result,'success',JSON.stringify(second.stop))
+  assert.deepEqual(names(corrected,second),[csv,compiled])
+  const ignored = start(compiled,'RSRC\0new',{ignore:true})
+  assert.deepEqual(names(ignored,await ignored.run()),[csv])
+  for (const [path,content] of [[compiled,'not a resource'],['data/text/other.en.translation','RSRC\0new'],['data/text/strings.en.translation.bak','RSRC\0new']])
+    assert.equal((await start(path,content).run()).result,'blocked',path)
 })
 
 test('the final check repeats earlier tests on the last commit',async t=>{

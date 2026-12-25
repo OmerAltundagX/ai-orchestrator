@@ -60,7 +60,7 @@ node cli.mjs projects
 node cli.mjs health
 ```
 
-**5. Run your first goal.** Commit your own changes first, including the `.gd.uid` files Godot creates, because planning needs a clean checkout.
+**5. Run your first goal.** The job starts from your last commit, so commit what it should build on, including the `.gd.uid` files Godot creates. Other unfinished work can stay as it is.
 
 ```powershell
 # Plan only, then read the tasks it saved
