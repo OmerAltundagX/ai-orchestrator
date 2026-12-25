@@ -129,14 +129,18 @@ export function providerUnits(history) {
 
 // The manager runs on Codex, from codex.manager.primary, then codex.manager.fallback. Claude takes
 // over from claude.manager when no Codex manager can run. Worker pause markers do not apply;
-// billing overrides, unverified accounts and a zero quota do.
+// billing overrides, unverified accounts and a zero quota do. With codex.manager.minWeeklyPercent,
+// askManager puts Claude first while less than that share of the ChatGPT weekly limit is left.
 export function managerModels(config, env = process.env) {
   const models = []
   for (const provider of ['codex', 'claude']) {
     const p = config[provider]
     const m = p?.manager
     check(m === undefined || (m && typeof m === 'object' && !Array.isArray(m) &&
-      Object.keys(m).every(key => ['primary','fallback'].includes(key))), 'Invalid manager configuration')
+      Object.keys(m).every(key => ['primary','fallback',...(provider === 'codex' ? ['minWeeklyPercent'] : [])].includes(key))),
+      'Invalid manager configuration')
+    const minimum = m?.minWeeklyPercent
+    check(minimum == null || (Number.isFinite(minimum) && minimum >= 0 && minimum <= 100), 'Invalid manager configuration')
     const named = [...new Set([m?.primary, m?.fallback].filter(model => model != null))]
     check(named.every(model => Array.isArray(p.available) && p.available.includes(model)),
       'Manager model missing from verified CLI list')

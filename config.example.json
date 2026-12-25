@@ -22,7 +22,8 @@
     },
     "manager": {
       "primary": null,
-      "fallback": null
+      "fallback": null,
+      "minWeeklyPercent": null
     },
     "subscriptionVerified": false,
     "paidOverageEnabled": true,

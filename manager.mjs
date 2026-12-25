@@ -40,12 +40,26 @@ function parse(detail) {
 // provider takes over after any failure, because a read-only call leaves nothing behind. Models that
 // failed are not tried again in this run. `spend` charges the queue budget before each launch and
 // throws when it is exhausted. `settings.down` collects providers that workers should avoid too.
+// While the ChatGPT weekly limit is below codex.manager.minWeeklyPercent, Claude goes first and
+// Codex is only the last resort. An unreadable limit changes nothing.
 export async function askManager({settings, execute, cwd, prompt, purpose, id, progress, spend}) {
   const failed = settings.failedManagers ??= new Set()
   const eligible = managerModels(settings.config, settings.env)
   check(eligible.length, 'No eligible manager model. Check codex.manager or claude.manager, subscriptionVerified, paidOverageEnabled=false and that remainingPercent is not 0.')
-  const models = eligible.filter(({model}) => !failed.has(model))
+  let models = eligible.filter(({model}) => !failed.has(model))
   check(models.length, 'Manager call failed: every configured manager model has already failed in this run.')
+  const minimum = settings.config.codex?.manager?.minWeeklyPercent
+  if (minimum && providers.every(name => models.some(({provider}) => provider === name))) {
+    const claudeFirst = [...models].sort((a, b) => (a.provider === 'codex') - (b.provider === 'codex'))
+    // Read again before each call until the limit is low, because a long run can cross it.
+    if (!settings.codexLow) {
+      const remaining = await settings.readWeekly()
+      settings.codexLow = remaining !== null && remaining < minimum
+      if (settings.codexLow) progress({phase:'manager-low', remaining, minimum, model:claudeFirst[0].model})
+      else if (remaining === null) progress({phase:'manager-limit-unknown', model:models[0].model})
+    }
+    if (settings.codexLow) models = claudeFirst
+  }
   const reasons = []
   for (const {provider, model} of models) {
     if (failed.has(model)) continue

@@ -10,7 +10,7 @@ import { reviewChanges } from './review.mjs'
 import { plannerPrompt, taskId, validatePlan } from './goal-plan.mjs'
 import { parseReply, sanitize } from './sanitize.mjs'
 import { runAi } from './usage.mjs'
-import { validation, worker } from './process.mjs'
+import { readCodexWeekly, validation, worker } from './process.mjs'
 import { toolsFor } from './project.mjs'
 import { checkpoint, createWorktree, scriptUid, setAside, gitCommand, gitStatus, inspectEdits, objectId,
   safeFile, verifyAiSettings, verifyRepository, worktreePath } from './worktree.mjs'
@@ -343,7 +343,7 @@ async function validateTask(cwd, task, queue, result, execute, gitRun, save, too
 
 // `project` is the selected project (project.mjs); `findProject` resolves a saved queue's project.
 export async function goalCommand({action, arg, values, project, findProject = () => project, local, execute, env,
-  gitRun = gitCommand, progress = event => console.error(JSON.stringify(event))}) {
+  gitRun = gitCommand, readWeekly = readCodexWeekly, progress = event => console.error(JSON.stringify(event))}) {
   let root = project.root
   check(values.tier === undefined && !values.approve, 'Use --approve-task ID on an executing resume')
   const direct = action === 'submit'
@@ -382,7 +382,7 @@ export async function goalCommand({action, arg, values, project, findProject = (
     check(!Object.values(queue.results).some(result => ['running','blocked'].includes(result.status) && !result.aside),
       'Queue has an interrupted or blocked attempt. Review worktree manually.')
   }
-  const settings = {config:readJson(join(local, 'config.json')), log:join(local, 'history.jsonl'), env, down:new Set()}
+  const settings = {config:readJson(join(local, 'config.json')), log:join(local, 'history.jsonl'), env, down:new Set(), readWeekly}
   if (creating) {
     const maxTasks = budget(values['max-tasks'], 6, 16)
     const maxAttempts = budget(values['max-attempts'], 8, 32)
@@ -393,7 +393,8 @@ export async function goalCommand({action, arg, values, project, findProject = (
       if (managing) {
         const models = managerModels(settings.config, settings.env).map(({model}) => model)
         check(models.length, 'No eligible manager model. Check codex.manager or claude.manager, subscriptionVerified, paidOverageEnabled=false and that remainingPercent is not 0.')
-        return {dryRun:true, action, manager:{models, maxCalls}, maxTasks, maxAttempts,
+        const minWeeklyPercent = settings.config.codex.manager?.minWeeklyPercent
+        return {dryRun:true, action, manager:{models, maxCalls, ...(minWeeklyPercent ? {minWeeklyPercent} : {})}, maxTasks, maxAttempts,
           next:'Use --prepare to let the manager plan and route for review, or --execute to run'}
       }
       const planner = selection(arg, settings, 'economic', true)

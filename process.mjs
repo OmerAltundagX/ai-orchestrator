@@ -113,7 +113,11 @@ export function worker({provider, model, readOnly = false}) {
   const args = ['-a','never','exec','-c','approval_policy="never"',
     ...(win ? ['-c','windows.sandbox="elevated"'] : []),'--ephemeral','--ignore-user-config','--no-subagents',
     '--sandbox',readOnly ? 'read-only' : 'workspace-write','--color','never','--json','--model',model,'-']
-  return win ? [process.execPath,[join(env.APPDATA,'npm','node_modules','@openai','codex','bin','codex.js'),...args]]
+  return codexCli(args)
+}
+
+function codexCli(args) {
+  return win ? [process.execPath,[join(env.APPDATA ?? '','npm','node_modules','@openai','codex','bin','codex.js'),...args]]
     : ['codex',args]
 }
 
@@ -165,14 +169,73 @@ export function scanGodotOutput(stream) {
   return scan
 }
 
-// `detail` optionally requests bounded capture or a complete scan of both Godot import streams.
-export function run(cwd, [exe,args,extra], seconds, input, detail = {}) {
-  // Forward only environment needed for native login, OS and tool discovery.
+// Forward only environment needed for native login, OS and tool discovery.
+function limitedEnv(extra) {
   const childEnv = { ...extra }
   for (const key of ['PATH','PATHEXT','SystemRoot','COMSPEC','TEMP','TMP','HOME','USERPROFILE',
     'APPDATA','LOCALAPPDATA','ProgramFiles','ProgramFiles(x86)','ProgramData','USERNAME','LANG','XDG_RUNTIME_DIR']) {
     if (env[key]) childEnv[key] = env[key]
   }
+  return childEnv
+}
+
+// Stops a child with everything it started. False means that could not be confirmed.
+function stopTree(child) {
+  let confirmed = true
+  if (win && child.pid && env.SystemRoot) {
+    const killed = spawnSync(join(env.SystemRoot,'System32','taskkill.exe'),['/PID',String(child.pid),'/T','/F'],
+      {windowsHide:true,timeout:5000,stdio:'ignore'})
+    confirmed = killed.status === 0
+  } else if (!win && child.pid) {
+    try { process.kill(-child.pid,'SIGKILL') } catch {}
+  }
+  if (child.pid) child.kill('SIGKILL')
+  return confirmed
+}
+
+// Percent of the ChatGPT weekly limit that is left, from an account/rateLimits/read result.
+// The weekly window is found by its length, because its position depends on the plan.
+export function weeklyRemaining(result) {
+  const limits = result?.rateLimits
+  const week = [limits?.primary, limits?.secondary].find(window => window?.windowDurationMins === 10080)
+  return Number.isFinite(week?.usedPercent) ? Math.min(100, Math.max(0, 100 - week.usedPercent)) : null
+}
+
+// Asks the Codex CLI's app server for the account limits. No model runs and no quota is used.
+// Resolves to null when the limit cannot be read.
+export function readCodexWeekly(seconds = 20, command = codexCli(['app-server'])) {
+  return new Promise(resolve => {
+    const child = spawn(command[0], command[1], {cwd:import.meta.dirname, env:limitedEnv(), shell:false,
+      windowsHide:true, detached:!win, stdio:['pipe','pipe','ignore']})
+    const send = message => child.stdin.write(JSON.stringify(message) + '\n')
+    let pending = '', remaining = null
+    const timer = setTimeout(() => { stopTree(child); child.stdout.destroy(); resolve(remaining) }, seconds*1000)
+    child.stdin.on('error',()=>{})
+    child.once('error',() => { clearTimeout(timer); resolve(null) })
+    child.once('close',() => { clearTimeout(timer); resolve(remaining) })
+    child.stdout.setEncoding('utf8')
+    child.stdout.on('data', chunk => {
+      const lines = (pending + chunk).split('\n')
+      pending = lines.pop()
+      for (const line of lines) {
+        let message
+        try { message = JSON.parse(line) } catch { continue }
+        if (message?.id === 1 && message.result) {
+          send({method:'initialized'})
+          send({id:2, method:'account/rateLimits/read'})
+        } else if (message?.id === 1 || message?.id === 2) {
+          remaining = weeklyRemaining(message.result)
+          child.stdin.end()
+        }
+      }
+    })
+    send({id:1, method:'initialize', params:{clientInfo:{name:'ai-orchestrator', version:'1.0.0'}}})
+  })
+}
+
+// `detail` optionally requests bounded capture or a complete scan of both Godot import streams.
+export function run(cwd, [exe,args,extra], seconds, input, detail = {}) {
+  const childEnv = limitedEnv(extra)
   return new Promise(resolve => {
     const capture = detail.capture
     const pipeOutput = capture || detail.scanGodotImport || detail.gut
@@ -197,14 +260,7 @@ export function run(cwd, [exe,args,extra], seconds, input, detail = {}) {
     let expired = false
     const timer = setTimeout(() => {
       expired = true
-      if (win && child.pid && env.SystemRoot) {
-        const killed = spawnSync(join(env.SystemRoot,'System32','taskkill.exe'),['/PID',String(child.pid),'/T','/F'],
-          {windowsHide:true,timeout:5000,stdio:'ignore'})
-        if (killed.status !== 0) detail.terminationUncertain = true
-      } else if (!win && child.pid) {
-        try { process.kill(-child.pid,'SIGKILL') } catch {}
-      }
-      if (child.pid) child.kill('SIGKILL')
+      if (!stopTree(child)) detail.terminationUncertain = true
       child.stdout?.destroy()
       child.stderr?.destroy()
     }, seconds*1000)

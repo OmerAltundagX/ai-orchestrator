@@ -13,7 +13,7 @@ import { collectContext, contextBlock, contextPathOk, limits, goalTerms } from '
 import { failureReason } from './failure.mjs'
 import { validatePlan, allowedPath } from './goal-plan.mjs'
 import { sanitize } from './sanitize.mjs'
-import { scanGodotOutput, validation, run, worker } from './process.mjs'
+import { scanGodotOutput, validation, run, worker, weeklyRemaining, readCodexWeekly } from './process.mjs'
 import { gitCommand, createWorktree, setAside } from './worktree.mjs'
 
 const entry = {subscriptionVerified:true,paidOverageEnabled:false,available:['mock','luna','sol'],
@@ -47,7 +47,7 @@ function fixture(t) {
   const base = git(['rev-parse','HEAD']).trim()
   const events = []
   const gitRun = (dir,args) => args[0] === 'lfs' ? '' : git(args,dir)
-  const call = (args, fake = assert.fail, env = {}) => main(args,cwd,fake,env,{gitRun,progress:event=>events.push(event)})
+  const call = (args, fake = assert.fail, env = {}, extra = {}) => main(args,cwd,fake,env,{gitRun,progress:event=>events.push(event),...extra})
   const planner = (tasks = [doc]) => async (_,command,__,prompt,detail) => {
     assert.ok(command[1].includes('read-only'))
     assert.ok(prompt.includes('User goal'))
@@ -1223,6 +1223,80 @@ test('Claude takes over as a read-only manager when Codex cannot run',async t=>{
   const dead = start('usage limit reached')
   await assert.rejects(dead.call([...managerGoal,'--prepare'],async (_,c,__,___,d)=>{ d.stderr = 'usage limit reached'; return 'failed' }),
     /sol \(quota\).*mock \(quota\)/)
+})
+
+test('Claude manages first while the ChatGPT weekly limit is low',async t=>{
+  const start = (readings,{claude = {primary:'mock'},dead = [],minWeeklyPercent = 20} = {})=>{
+    const f = managedFixture(t), models = []
+    writeFileSync(join(f.local,'config.json'),JSON.stringify({...managed,
+      codex:{...managed.codex,manager:{...managed.codex.manager,minWeeklyPercent}},
+      claude:{...managed.claude,...(claude ? {manager:claude} : {})}}))
+    const fake = team({plan:{tasks:[doc],routes:{docs:{provider:'claude',tier:'economic'}}}})
+    const execute = async (dir,command,seconds,prompt,detail)=>{
+      if (!isManager(prompt)) return fake(dir,command,seconds,prompt,detail)
+      models.push(modelOf(command))
+      if (dead.includes(modelOf(command))) { detail.stderr = 'usage limit reached'; detail.exitCode = 1; return 'failed' }
+      return fake(dir,[command[0],[...command[1],'read-only']],seconds,prompt,detail)
+    }
+    let reads = 0
+    const readWeekly = async ()=>{ assert.ok(reads < readings.length,'unexpected limit read'); return readings[reads++] }
+    return {...f,models,reads:()=>reads,go:(...args)=>f.call([...managerGoal,...args],execute,{},{readWeekly})}
+  }
+  const phases = f=>f.events.map(e=>e.phase).filter(p=>/^manager-/.test(p))
+  // Low from the start: read once, then Claude plans and reviews.
+  const low = start([19])
+  assert.equal((await low.go('--execute')).result,'success')
+  assert.deepEqual(low.models,['mock','mock'])
+  assert.deepEqual(low.events.find(e=>e.phase === 'manager-low'),{phase:'manager-low',remaining:19,minimum:20,model:'mock'})
+  // Exactly at the minimum is not below it, and the limit can be crossed during a run.
+  const crossing = start([20,19])
+  assert.equal((await crossing.go('--execute')).result,'success')
+  assert.deepEqual(crossing.models,['sol','mock'])
+  // An unreadable limit keeps Codex.
+  const unknown = start([null])
+  await unknown.go('--prepare')
+  assert.deepEqual([unknown.models,phases(unknown)],[['sol'],['manager-limit-unknown']])
+  // Codex is the last resort when Claude cannot run.
+  const last = start([4],{dead:['mock']})
+  assert.equal((await last.go('--prepare')).result,'prepared')
+  assert.deepEqual(last.models,['mock','sol'])
+  // Without a Claude manager or a minimum, and in the offline preview, nothing is read.
+  for (const options of [{claude:null},{minWeeklyPercent:null}]) {
+    const none = start([],options)
+    await none.go('--prepare')
+    assert.deepEqual(none.models,['sol'])
+  }
+  const preview = start([])
+  assert.equal((await preview.go()).manager.minWeeklyPercent,20)
+  for (const minWeeklyPercent of [-1,101,'20'])
+    await assert.rejects(start([],{minWeeklyPercent}).go(),/Invalid manager configuration/)
+  await assert.rejects(start([],{claude:{primary:'mock',minWeeklyPercent:20}}).go(),/Invalid manager configuration/)
+})
+
+test('the weekly limit is found by window length and read from the app server',async t=>{
+  const week = usedPercent=>({usedPercent,windowDurationMins:10080}), hours = {usedPercent:5,windowDurationMins:300}
+  assert.equal(weeklyRemaining({rateLimits:{primary:hours,secondary:week(96)}}),4)
+  assert.equal(weeklyRemaining({rateLimits:{primary:week(30),secondary:null}}),70)
+  assert.equal(weeklyRemaining({rateLimits:{primary:week(104)}}),0)
+  for (const unreadable of [undefined,null,{},{rateLimits:null},{rateLimits:{primary:hours}},{rateLimits:{primary:week(null)}}])
+    assert.equal(weeklyRemaining(unreadable),null)
+  const dir = mkdtempSync(join(tmpdir(),'weekly-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  const server = (name,answer)=>{
+    const path = join(dir,name+'.mjs')
+    writeFileSync(path,`import { createInterface } from 'node:readline'
+const say = m => console.log(JSON.stringify(m))
+createInterface({input:process.stdin}).on('line',line => {
+  const m = JSON.parse(line)
+  if (m.id === 1) { console.log('noise'); say({id:1,result:{}}) }
+  if (m.method === 'account/rateLimits/read') { ${answer} }
+})`)
+    return [process.execPath,[path]]
+  }
+  assert.equal(await readCodexWeekly(15,server('ok',`say({id:2,result:{rateLimits:{secondary:{usedPercent:81,windowDurationMins:10080}}}})`)),19)
+  assert.equal(await readCodexWeekly(15,server('error',`say({id:2,error:{message:'not logged in'}})`)),null)
+  assert.equal(await readCodexWeekly(1,server('silent','')),null)
+  assert.equal(await readCodexWeekly(5,[join(dir,'missing'),[]]),null)
 })
 
 test('a worker keeps its edit tools and a read-only Claude has none',()=>{

@@ -48,7 +48,7 @@ Copy-Item config.example.json local/config.json
 **3. Fill in `local/config.json`.** Set `godot` to the full path of the Godot console executable. For each provider you use:
 
 - List the model IDs its CLI offers in `available`, then assign them to `economic`, `standard` and `powerful`.
-- For Codex, also set `manager.primary` to a strong model. Set it for Claude too if Claude should take over planning and review when Codex cannot run.
+- For Codex, also set `manager.primary` to a strong model. Set it for Claude too if Claude should take over planning and review when Codex cannot run. With `codex.manager.minWeeklyPercent` (for example 20), Claude takes over as soon as less than that percentage of the ChatGPT weekly limit is left.
 - Turn off paid overage in your account. Only then set `subscriptionVerified` to `true` and `paidOverageEnabled` to `false`.
 
 A provider you do not use can stay as it is.
@@ -91,7 +91,7 @@ Run each as `node cli.mjs <command>`. Add `--project NAME` to `manage`, `health`
 - Task, worker and manager budgets cap every run. Change them with `--max-tasks`, `--max-attempts` and `--max-manager-calls`.
 - Workers cannot edit `addons`, `assets`, `project.godot` or agent instructions. Deleting, publishing, installing and merging stay manual.
 - The manager can approve high-risk tasks. Any it does not approve wait for you.
-- `quota` shows the real token counts of past calls. The tool cannot read how much of your subscription limit is left.
+- `quota` shows the real token counts of past calls. It does not show how much of your subscription limit is left. Only the ChatGPT weekly limit is read, and only for `minWeeklyPercent`.
 - Task text and file excerpts are sent to the AI providers. Files that look like they hold secrets are left out, but keep secrets out of goals and tracked files.
 
 ## More
