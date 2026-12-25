@@ -615,7 +615,7 @@ export async function goalCommand({action, arg, values, project, findProject = (
         checkDirectory(join(local, 'shots'))
         return takeShots({shots:wanted, cwd, dir:shotDir, name, execute, tools:toolsFor(settings.config, project, env, local)})
       }
-      // How it looked before, for comparison. Without edits to compare against there is nothing to lose here.
+      // How it looked before the change, for comparison in the review.
       if (previous?.before && (ready || previous.before.head === queue.head)) result.before = previous.before
       else if (wanted.length && !ready) {
         progress({phase:'shots-before', task:task.id, count:wanted.length})

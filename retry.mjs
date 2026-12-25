@@ -27,12 +27,14 @@ export function reopen({queue, gitRun, root, cwd, local, save, progress, asidePa
     if (!result) continue
     const ready = finished(task, result)
     if (partial) {
+      // Without its copy (deleted by hand, or a reopening that broke off here) the task starts afresh.
+      const copy = join(local, ...result.aside.split('/')), kept = existsSync(copy)
       const from = freePath(local, `${result.aside}-stopped`)
-      renameSync(join(local, ...result.aside.split('/')), join(local, ...from.split('/')))
+      if (kept) renameSync(copy, join(local, ...from.split('/')))
       delete result.aside
       delete result.error
       result.retry = true   // later tasks may be done already
-      if (ready) result.recheck = {from}
+      if (ready && kept) result.recheck = {from}
     } else {
       const edits = queue.worktree ? inspectEdits(gitRun, cwd, task, true) : []
       delete result.recheck

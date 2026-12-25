@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, existsSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, renameSync, rmSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -1768,6 +1768,17 @@ test('unfinished edits of a timeout are saved and the task starts again',async t
   assert.equal(done.result,'success',JSON.stringify(done.stop))
   assert.equal(log.filter(l=>l.includes(':')).length,1)
   assert.equal(readFileSync(join(local,'blocked',late.id,'one-stopped-1/files/tests/test_time.gd'),'utf8'),'# half\n')
+})
+
+test('a set-aside task without its copy starts afresh',async t=>{
+  const {call,local} = managedFixture(t), tasks = [part('one','tests/test_new.gd'),part('three','tests/test_three.gd')]
+  const partial = await call([...managerGoal,'--execute'],crew({tasks,gut:s=>s !== 'test_one'}))
+  assert.equal(partial.result,'partial')
+  renameSync(join(local,'blocked',partial.id,'one'),join(local,'elsewhere'))
+  const log = []
+  const done = await call(['resume',partial.id,'--execute'],crew({tasks,log}))
+  assert.equal(done.result,'success',JSON.stringify(done.stop))
+  assert.equal(log.filter(l=>l.startsWith('one:')).length,1)
 })
 
 test('set-aside tasks are put back on resume and free the tasks that waited for them',async t=>{
