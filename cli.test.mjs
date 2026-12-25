@@ -14,6 +14,7 @@ import { failureReason } from './failure.mjs'
 import { validatePlan, allowedPath, plannerPrompt } from './goal-plan.mjs'
 import { sanitize } from './sanitize.mjs'
 import { stopCause } from './monitor.mjs'
+import { readManagerPlan, readReview } from './manager.mjs'
 import { scanGodotOutput, stopChildren, validation, watchChildren, run, worker, weeklyRemaining, readCodexWeekly, claudeWeekly, readClaudeWeekly } from './process.mjs'
 import { gitCommand, createWorktree, setAside } from './worktree.mjs'
 import { readShots, shotOptions } from './visual.mjs'
@@ -1325,6 +1326,39 @@ test('a failed screenshot is only reported',async t=>{
 test('unreadable screenshot choices are ignored',async t=>{
   const none = await lookJob(t,{visuals:'nonsense'})
   assert.deepEqual([none.done.result,none.drawn.length],['success',0])
+})
+
+test('checks agreed in the plan reach the worker and decide the review',async t=>{
+  const checks = ['README says corrected','No other file changed']
+  const start = async (replies,plan = {docs:checks})=>{
+    const f = managedFixture(t), calls = []
+    const fake = correcting({calls,texts:['first\n','second\n']})
+    const done = await f.call([...managerGoal,'--execute'],async (dir,command,seconds,prompt,detail)=>{
+      const result = await fake(dir,command,seconds,prompt,detail)
+      if (isManager(prompt)) detail.stdout = JSON.stringify(prompt.includes('reviewing one worker change') ? replies.shift() : {tasks:[doc],checks:plan})
+      return result
+    })
+    return {...f,done,calls}
+  }
+  const {done,calls,call} = await start([{...accept,checks:['yes: line 1','No - tests/x changed too']},{...accept,checks:['yes','unclear: cannot see']}])
+  assert.equal(done.result,'success',JSON.stringify(done.stop))
+  assert.deepEqual(calls.map(c=>c.purpose),['plan','worker','review','worker','review'])
+  assert.ok(calls[1].prompt.includes(JSON.stringify(checks)) && calls[2].prompt.includes('2. No other file changed'))
+  assert.ok(calls[3].prompt.includes('Not met: No other file changed (tests/x changed too)'))
+  assert.deepEqual(done.tasks[0].managerReview.checks,[{met:'yes',note:''},{met:'unclear',note:'cannot see'}])
+  assert.match((await call(['summary',done.id])).text,/1 of 2 checks confirmed/)
+})
+
+test('missing or unreadable checks never cost a plan or a review',()=>{
+  const read = checks=>readManagerPlan({tasks:[doc],checks},1,'x').checks
+  assert.deepEqual(read(undefined),{})
+  assert.deepEqual(read(['x']),{})
+  assert.deepEqual(read({docs:'x',other:['y']}),{})
+  assert.deepEqual(read({docs:[' a ',1,'','a','b','c','d','e','f','g']}),{docs:['a','b','c','d','e','f']})
+  for (const checks of [undefined,['yes'],['yes','maybe'],'yes'])
+    assert.deepEqual(readReview({...accept,checks},['a','b']),accept)
+  assert.deepEqual(readReview({...reject,checks:['no: x']},['a']).reason,reject.reason)
+  assert.throws(()=>readReview({...accept,merge:true},[]),/verifiable/)
 })
 
 test('planners are told the instruction limit, with room to spare',()=>{
