@@ -10,8 +10,9 @@ import { gitCommand } from './worktree.mjs'
 import { health, quota, readConfig, diagnose } from './monitor.mjs'
 import { clean } from './clean.mjs'
 import { history } from './history.mjs'
+import { lessonsCommand } from './lessons.mjs'
 import { describeProjects, directProject, loadProjects, selectProject, toolsFor } from './project.mjs'
-import { cleanText, isQueueReport, progressLine, readLanguage, summaryFor } from './summary.mjs'
+import { cleanText, isQueueReport, lessonsText, progressLine, readLanguage, summaryFor } from './summary.mjs'
 
 const home = join(import.meta.dirname, 'local')
 let held = null   // the lock this process holds
@@ -62,8 +63,8 @@ export async function main(argv, cwd, execute = run, env = process.env, adapters
   const goal = ['goal','submit','resume','manage'].includes(action)
   const control = ['pause-worker','enable-worker'].includes(action)
   if (control) check(['claude','codex'].includes(arg) && Object.keys(values).every(k=>k==='execute'))
-  check(positionals.length <= 2 && (goal || control || action === 'clean' || ['task','gut','visual','import'].includes(action)))
-  if (action === 'clean') check(Object.keys(values).every(key => ['execute','project'].includes(key)))
+  check(positionals.length <= 2 && (goal || control || ['clean','lessons'].includes(action) || ['task','gut','visual','import'].includes(action)))
+  if (['clean','lessons'].includes(action)) check(Object.keys(values).every(key => ['execute','project'].includes(key)))
   const aiPreview = action === 'task'
   check(goal || (!values.prepare && values['approve-task'] === undefined &&
     values['max-tasks'] === undefined && values['max-attempts'] === undefined &&
@@ -95,6 +96,7 @@ export async function main(argv, cwd, execute = run, env = process.env, adapters
     }
     if (action === 'clean') return clean({local, id:arg, execute:values.execute === true, gitRun:adapters.gitRun ?? gitCommand,
       projects:registry && !values.project ? registry.projects : [project]})
+    if (action === 'lessons') return lessonsCommand({local, project:project.name, arg, execute:values.execute === true})
     if (goal) return await goalCommand({action, arg, values:options, project, findProject, local, execute, env, ...adapters})
     if (aiPreview) {
       const config = JSON.parse(readFileSync(join(local,'config.json'),'utf8').replace(/^\uFEFF/,''))
@@ -136,6 +138,7 @@ if (import.meta.main) {
     const report = await main(argv, undefined, undefined, undefined, readable ? {progress} : {})
     if (report.action === 'summary') console.log(argv.length === process.argv.length - 2 ? report.text : JSON.stringify(report,null,2))
     else if (readable && report.action === 'clean') console.log(cleanText(report, language))
+    else if (readable && report.action === 'lessons') console.log(lessonsText(report, language))
     else if (readable && isQueueReport(report)) console.log('\n' + summaryFor(report, home))
     else console.log(JSON.stringify(report,null,2))
     if (report.result && !['success','preview','prepared'].includes(report.result)) process.exitCode = 1

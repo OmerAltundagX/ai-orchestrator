@@ -14,6 +14,7 @@ import { failureReason } from './failure.mjs'
 import { validatePlan, allowedPath, plannerPrompt } from './goal-plan.mjs'
 import { sanitize } from './sanitize.mjs'
 import { stopCause } from './monitor.mjs'
+import { addLesson, lessonsFor } from './lessons.mjs'
 import { readManagerPlan, readReview } from './manager.mjs'
 import { scanGodotOutput, stopChildren, validation, watchChildren, run, worker, weeklyRemaining, readCodexWeekly, claudeWeekly, readClaudeWeekly } from './process.mjs'
 import { gitCommand, createWorktree, setAside } from './worktree.mjs'
@@ -1368,6 +1369,39 @@ test('checks agreed in the plan reach the worker and decide the review',async t=
   assert.ok(calls[3].prompt.includes('Not met: No other file changed (tests/x changed too)'))
   assert.deepEqual(done.tasks[0].managerReview.checks,[{met:'yes',note:''},{met:'unclear',note:'cannot see'}])
   assert.match((await call(['summary',done.id])).text,/1 of 2 checks confirmed/)
+})
+
+test('a lesson from a rejection is given to later planners and workers of that project only',async t=>{
+  const {call,local,events} = managedFixture(t), lesson = 'Keep the original wording of quoted text.'
+  const calls = []
+  assert.equal((await call([...managerGoal,'--execute'],correcting({calls,reviews:[{...reject,lesson}]}))).result,'success')
+  assert.ok(calls.every(c=>!c.prompt.includes('"lessons"') && !c.prompt.includes('Lessons from')))
+  assert.deepEqual(events.filter(e=>e.phase === 'lesson').map(e=>e.text),[lesson])
+  const later = []
+  await call([...managerGoal,'--execute'],team({plan:{tasks:[doc]},calls:later,review:()=>({...accept,lesson:'Nothing went wrong here at all.'})}))
+  assert.ok(later[0].prompt.includes('Lessons from earlier jobs') && later[0].prompt.includes(lesson))
+  assert.ok(later[1].prompt.includes(`"lessons":["${lesson}"]`))
+  assert.deepEqual(lessonsFor(local,'default'),[lesson])   // a clean accept teaches nothing
+  assert.deepEqual(lessonsFor(local,'other'),[])
+  assert.deepEqual((await call(['lessons'])).lessons.map(l=>[l.number,l.text]),[[1,lesson]])
+  assert.equal((await call(['lessons','1'])).forget,lesson)
+  await assert.rejects(call(['lessons','2','--execute']),/No lesson/)
+  await call(['lessons','1','--execute'])
+  assert.deepEqual(lessonsFor(local,'default'),[])
+})
+
+test('the lesson list stays short, unique and free of private text',t=>{
+  const {local} = fixture(t)
+  for (let n = 1; n <= 35; n++) addLesson(local,'x',`Lesson number ${n} about the game`)
+  addLesson(local,'x','lesson number 20, about the GAME!')
+  addLesson(local,'x','Write to someone@example.org in C:/secret/place',['C:/secret/place'])
+  assert.equal(addLesson(local,'x','short'),false)
+  const saved = JSON.parse(readFileSync(join(local,'lessons.json'),'utf8')).x
+  assert.deepEqual([saved.length,saved[1].times,lessonsFor(local,'x').length],[30,2,8])
+  assert.equal(saved[0].text,'Write to [email] in [hidden]')
+  writeFileSync(join(local,'lessons.json'),'{broken')
+  assert.deepEqual([lessonsFor(local,'x'),addLesson(local,'x','A later lesson text')],[[],false])
+  assert.equal(readFileSync(join(local,'lessons.json'),'utf8'),'{broken')
 })
 
 test('missing or unreadable checks never cost a plan or a review',()=>{

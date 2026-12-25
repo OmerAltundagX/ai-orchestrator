@@ -83,6 +83,7 @@ It ends with a short summary: what is done, what was set aside, the tokens used 
 | `health` | Check the project, tools and settings. |
 | `quota`, `workers`, `history` | Show estimated use, worker status and past results. |
 | `clean` | List old job branches and worktrees that can go. Add `--execute` to remove them. |
+| `lessons` | List what earlier jobs in the project taught. `lessons <number> --execute` forgets one. |
 | `gut <test> --execute` | Run one GUT test script without AI. |
 
 Run each as `node cli.mjs <command>`. Add `--project NAME` to `manage`, `health` or `gut` to use a project other than the default.

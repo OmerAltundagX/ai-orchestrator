@@ -48,6 +48,8 @@ const languages = {
       execute:id => `To remove: node cli.mjs clean ${id ? id + ' ' : ''}--execute`,
       one:'To remove a kept one as well, after saving its change: node cli.mjs clean ID --execute'
     },
+    lessons:{none:project => `No lessons yet for ${project}.`, some:(project, used) => `Lessons for ${project}. The first ${used} are given to planners and workers.`,
+      forget:'To forget one: node cli.mjs lessons NUMBER --execute', forgotten:text => `Forgotten: ${text}`, would:text => `Would forget: ${text}\nTo do it, add --execute.`},
     progress:{
       planning:e => `Planning with ${e.model}`,
       manager:e => `${e.purpose === 'plan' ? 'Planning' : 'Reviewing'} with ${e.model}`,
@@ -57,6 +59,7 @@ const languages = {
       rechecking:e => `${e.task}: checking the finished changes again, without a worker`,
       shots:e => `${e.task}: taking ${plural(e.count, 'screenshot')} of the game for the review`,
       'shots-before':e => `${e.task}: taking ${plural(e.count, 'screenshot')} of the game before the change`,
+      lesson:e => `Lesson kept for later jobs: ${e.text}`,
       uncommitted:e => `${plural(e.files, 'uncommitted file')} in the project left alone. This job starts from the last commit`,
       overlap:e => `Also changed in your project, so merging may conflict: ${e.files.join(', ')}`,
       limits:e => `Weekly limit left: ${limitList(e.limits, left => left === null ? 'unknown' : `${left}%`)}`,
@@ -108,6 +111,8 @@ const languages = {
       execute:id => `Silmek için: node cli.mjs clean ${id ? id + ' ' : ''}--execute`,
       one:'Duranlardan birini de, değişikliğini saklayıp silmek için: node cli.mjs clean KİMLİK --execute'
     },
+    lessons:{none:project => `${project} için henüz ders yok.`, some:(project, used) => `${project} projesinin dersleri. İlk ${used} tanesi planlayana ve işçilere verilir.`,
+      forget:'Birini silmek için: node cli.mjs lessons NUMARA --execute', forgotten:text => `Silindi: ${text}`, would:text => `Silinecek ders: ${text}\nSilmek için --execute ekle.`},
     progress:{
       planning:e => `Planlanıyor (${e.model})`,
       manager:e => `${e.purpose === 'plan' ? 'Planlanıyor' : 'İnceleniyor'} (${e.model})`,
@@ -117,6 +122,7 @@ const languages = {
       rechecking:e => `${e.task}: hazır değişiklikler yeniden denetleniyor, işçi çalışmıyor`,
       shots:e => `${e.task}: inceleme için oyundan ${e.count} ekran görüntüsü alınıyor`,
       'shots-before':e => `${e.task}: değişiklikten önce oyundan ${e.count} ekran görüntüsü alınıyor`,
+      lesson:e => `Sonraki işler için ders yazıldı: ${e.text}`,
       uncommitted:e => `Projede commit'lenmemiş ${e.files} dosya var, onlara dokunulmuyor. İş son commit'ten başlıyor`,
       overlap:e => `Bu dosyalar senin klasöründe de değişmiş, birleştirirken çakışabilir: ${e.files.join(', ')}`,
       limits:e => `Kalan haftalık limit: ${limitList(e.limits, left => left === null ? 'okunamadı' : `%${left}`)}`,
@@ -236,6 +242,14 @@ export function cleanText(report, language = 'en') {
   return lines.join('\n')
 }
 
+export function lessonsText(report, language = 'en') {
+  const t = texts(language).lessons
+  if (report.forget) return (report.dryRun ? t.would : t.forgotten)(report.forget)
+  if (!report.lessons.length) return t.none(report.project)
+  return [t.some(report.project, report.used), '',
+    ...report.lessons.map(item => `  ${String(item.number).padStart(2)}. ${item.text}  (${item.date}${item.times > 1 ? `, ${item.times}x` : ''})`), '', t.forget].join('\n')
+}
+
 export function summaryFor(report, local) {
   let rows = []
   try { rows = readFileSync(join(local, 'history.jsonl'), 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)) }
@@ -250,5 +264,5 @@ export function progressLine(event, language = 'en') {
   return t.progress[event.phase]?.(shown) ?? null
 }
 export const languageKeys = Object.fromEntries(Object.entries(languages).map(([name, t]) =>
-  [name, ['kind', 'label', 'steps', 'cause', 'progress', 'clean'].flatMap(group => Object.keys(t[group]))
+  [name, ['kind', 'label', 'steps', 'cause', 'lessons', 'progress', 'clean'].flatMap(group => Object.keys(t[group]))
     .concat(Object.keys(t.clean.result), Object.keys(t.clean.reason)).concat(Object.keys(t)).sort()]))
