@@ -7,6 +7,8 @@ import { dirname, join, resolve } from 'node:path'
 import { check } from './plan.mjs'
 import { git } from './process.mjs'
 
+const lockedIndex = 'Another Git command is using this working copy, or one was cut off a moment ago. Try again in a few minutes.'
+
 export function gitCommand(cwd, args, spawn = spawnSync, baseEnv = process.env) {
   const env = Object.fromEntries(Object.entries(baseEnv).filter(([key]) => !/^GIT_/i.test(key)))
   env.GIT_TERMINAL_PROMPT = '0'
@@ -27,7 +29,8 @@ export function gitCommand(cwd, args, spawn = spawnSync, baseEnv = process.env) 
       timeout:180000, maxBuffer:2 * 1024 * 1024
     })
 
-    check(result.status === 0, `Git ${args[0]} failed. Inspect the worktree manually.`)
+    check(result.status === 0, /index\.lock/.test(result.stderr ?? '') ? `Git ${args[0]} failed. ${lockedIndex}`
+      : `Git ${args[0]} failed. Inspect the worktree manually.`)
     return result.stdout
   } finally {
     removeHookDir(hookDir, {
@@ -70,6 +73,25 @@ export function createWorktree(gitRun, root, cwd, branch, base) {
   if (usesLfs(cwd)) gitRun(cwd, ['lfs', 'checkout'])
   verifyRepository(gitRun, cwd, branch, base, root)
   check(!gitStatus(gitRun, cwd).length, 'New worktree is dirty')
+}
+
+// A Git command that was killed leaves index.lock behind, and every later one that writes refuses.
+// None of the commands used here takes minutes, so an old lock belongs to nobody any more.
+export const lockPatience = 5 * 60 * 1000
+export function freeIndex(gitRun, cwd) {
+  const path = resolve(cwd, gitRun(cwd, ['rev-parse', '--git-path', 'index.lock']).trim())
+  const stat = lstatSync(path, {throwIfNoEntry:false})
+  if (!stat) return
+  check(Date.now() - stat.mtimeMs > lockPatience, lockedIndex)
+  unlinkSync(path)
+}
+
+// Whether a person's or worker's change is there. Status alone also lists files whose recorded size is
+// out of date, such as LFS files after a checkout that was cut off; their content is what counts.
+export function hasEdits(gitRun, cwd) {
+  const entries = gitStatus(gitRun, cwd)
+  return entries.some(entry => !entry.startsWith(' M')) ||
+    (entries.length > 0 && gitRun(cwd, ['diff', '--name-only', '--no-ext-diff', 'HEAD']).trim() !== '')
 }
 
 // Undoes createWorktree when planning failed. Without --force Git keeps a worktree that has edits.

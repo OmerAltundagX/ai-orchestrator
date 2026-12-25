@@ -16,7 +16,8 @@ import { shotOptions, takeShots } from './visual.mjs'
 import { addLesson, lessonsFor } from './lessons.mjs'
 import { playHelp, playThrough } from './play.mjs'
 import { reopen, restoreAside } from './retry.mjs'
-import { byproduct, checkpoint, createWorktree, discardWorktree, setAside, gitCommand, gitStatus, inspectEdits, objectId,
+import { removeLeftovers } from './clean.mjs'
+import { byproduct, checkpoint, createWorktree, discardWorktree, freeIndex, setAside, gitCommand, gitStatus, inspectEdits, objectId,
   safeFile, translationOutput, unrecordedCheckpoint, unstage, verifyAiSettings, verifyRepository, worktreePath } from './worktree.mjs'
 
 const queueId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
@@ -366,14 +367,16 @@ async function validateTask(cwd, task, queue, result, execute, gitRun, save, too
 // The unfinished attempt stays counted and its edits are saved before the worktree returns to the last
 // commit. A task whose accepted change was already committed counts as done. Anything outside the
 // task's scope still stops here for a person.
-function recoverInterrupted({queue, gitRun, root, cwd, local, save, progress}) {
+function recoverInterrupted({queue, project, gitRun, root, cwd, local, save, progress}) {
   const task = queue.tasks.find(task => task.id === queue.stop.task)
   const result = queue.results[task?.id]
   if (result?.status !== 'running') {
+    if (!queue.worktree) removeLeftovers({project, local, gitRun, progress, id:queue.id})
     check(task && !queue.worktree && !existsSync(cwd), 'Queue was interrupted while its worktree was made. Review it manually.')
     delete queue.stop
     return save()
   }
+  freeIndex(gitRun, cwd)
   const accepted = result.tests?.length === task.gut.length && result.tests.every(test => test.result === 'success') &&
     typeof result.summary === 'string' && (!queue.managed || result.managerReview?.decision === 'accept')
   const made = accepted && task.files.length ? unrecordedCheckpoint(gitRun, cwd, task, queue.head) : null
@@ -440,7 +443,7 @@ export async function goalCommand({action, arg, values, project, findProject = (
     if (!values.execute) return report(queue, 'preview', true, cwd)
     check(!queue.worktree || existsSync(cwd) || queue.tasks.every(task => queue.results[task.id]?.status === 'done'),
       'The worktree of this queue was removed. Start a new goal.')
-    if (queue.stop?.kind === 'interrupted') recoverInterrupted({queue, gitRun, root, cwd, local, save, progress})
+    if (queue.stop?.kind === 'interrupted') recoverInterrupted({queue, project, gitRun, root, cwd, local, save, progress})
     if (values['max-attempts'] !== undefined) queue.maxAttempts = Math.max(queue.maxAttempts, budget(values['max-attempts'], 0, 32))
     if (values['max-manager-calls'] !== undefined) {
       check(queue.managed, 'Manager budgets apply only to manage')
@@ -490,6 +493,7 @@ export async function goalCommand({action, arg, values, project, findProject = (
     const base = gitRun(root, ['rev-parse', 'HEAD']).trim()
     check(objectId.test(base), 'Invalid source commit')
     verifyRepository(gitRun, root, null, base)
+    removeLeftovers({project, local, gitRun, progress})
     let managed
     let tasks = submitted
     const branch = `ai-goal/${id}`

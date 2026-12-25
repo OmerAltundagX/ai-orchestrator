@@ -2,7 +2,8 @@ extends SceneTree
 ## Plays a short, fixed list of steps in the running game and writes down what happened.
 ## Works for any project and needs nothing installed in it: the orchestrator starts Godot with
 ## this script and names the plan file in ORCHESTRATOR_PLAY. A step can only send input, wait,
-## take a picture and read a property. It never calls a method or sets a value.
+## take a picture, and read or set a plain property. The only method it calls is the
+## property's own setter.
 
 const FPS := 60
 const SETTLE := 30   # frames between the start of the scene and the first step
@@ -62,7 +63,35 @@ func _do(step: Dictionary) -> Dictionary:
 			await RenderingServer.frame_post_draw
 			var saved := root.get_texture().get_image().save_png(step.path)
 			return {} if saved == OK else {"error": error_string(saved)}
+		"set":
+			return await _change(step)
 	return _look(step)
+
+
+## Gives a number, true/false or text property another value of its own kind. A node that has
+## set_health(value) for health is asked to do it itself, so the rest of the game hears of it.
+func _change(step: Dictionary) -> Dictionary:
+	var node := _find(step.node)
+	if node == null:
+		return {"error": "node not found"}
+	if not String(step.property).get_slice(":", 0) in node:
+		return {"error": "property not found"}
+	var path := NodePath(step.property)
+	var old: Variant = node.get_indexed(path)
+	var value: Variant = step.value
+	if typeof(old) == TYPE_INT and typeof(value) == TYPE_FLOAT:
+		value = roundi(value)
+	elif typeof(old) == TYPE_STRING_NAME and typeof(value) == TYPE_STRING:
+		value = StringName(value)
+	if typeof(old) != typeof(value):
+		return {"error": "this property holds another kind of value"}
+	var setter := "set_" + String(step.property)
+	if node.get_method_list().any(func(method: Dictionary) -> bool: return method.name == setter and method.args.size() == 1):
+		node.call(setter, value)
+	else:
+		node.set_indexed(path, value)
+	await _frames(2)
+	return {"was": _plain(old), "value": _plain(node.get_indexed(path))}
 
 
 func _look(step: Dictionary) -> Dictionary:

@@ -1,7 +1,7 @@
 import { copyFileSync, existsSync, mkdirSync, readdirSync, renameSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { check } from './plan.mjs'
-import { byproduct, inspectEdits, setAside, translationOutput, unstage, verifyRepository } from './worktree.mjs'
+import { byproduct, freeIndex, inspectEdits, setAside, translationOutput, unstage, verifyRepository } from './worktree.mjs'
 
 // Reopens a stopped queue when a person resumes it. Finished edits are checked again before any model
 // runs, because the cause may have been the tools (a false alarm, a full disk, a flaky test) or may
@@ -19,7 +19,10 @@ function freePath(local, path) {
 export function reopen({queue, gitRun, root, cwd, local, save, progress, asidePath}) {
   const {kind, task:id, message} = queue.stop
   const partial = kind === 'partial'
-  if (queue.worktree) verifyRepository(gitRun, cwd, queue.branch, queue.head, root)
+  if (queue.worktree) {
+    verifyRepository(gitRun, cwd, queue.branch, queue.head, root)
+    freeIndex(gitRun, cwd)
+  }
   // Everything that can refuse comes first, so a refusal leaves the saved queue as it was.
   const tasks = queue.tasks.filter(task => partial ? queue.results[task.id]?.aside : task.id === id)
   for (const task of tasks) {

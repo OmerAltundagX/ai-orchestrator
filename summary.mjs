@@ -21,6 +21,7 @@ const languages = {
     passed:count => `${plural(count, 'test')} passed`, corrected:'corrected once', checks:(met, all) => `${met} of ${all} checks confirmed`,
     played:(right, all) => `played the game, ${right} of ${all} steps as expected`, tookOver:from => `took over from ${from}`,
     needs:id => `needs ${id}`, testsOnly:'tests only', approved:'high risk, approved by the manager', unapproved:'high risk, needs your approval',
+    unseen:'The screenshots do not show the change itself. Look at it in the game before you merge.',
     saved:path => `Changes saved in ${path}`, shots:paths => `Screenshots: ${paths}`,
     finalCheck:'Final check passed: earlier tests still pass on the last commit.',
     tokens:(input, cached, output, calls) => `Tokens: ${input} in (${cached} cached), ${output} out, ${plural(calls, 'AI call')}`,
@@ -62,6 +63,8 @@ const languages = {
       look:id => `node cli.mjs summary ${shortId(id)}`, notice:(done, attention) => [`${plural(done, 'goal')} finished`, attention ? `${attention} need${attention === 1 ? 's' : ''} your attention` : 'Review the branches when you are ready'],
       noticeStopped:'The work list stopped'},
     progress:{
+      leftover:e => `Removed the empty working copy of a run that was cut off (${shortId(e.id)})`,
+      'leftover-kept':e => `A run that was cut off left a working copy that needs a look: node cli.mjs clean ${shortId(e.id)}`,
       planning:e => `Planning with ${e.model}`,
       manager:e => `${e.purpose === 'plan' ? 'Planning' : 'Reviewing'} with ${e.model}`,
       'manager-failed':e => `${e.model} could not run (${e.reason})`,
@@ -98,6 +101,7 @@ const languages = {
     passed:count => `${count} test geçti`, corrected:'bir kez düzeltildi', checks:(met, all) => `${met}/${all} ölçüt doğrulandı`,
     played:(right, all) => `oyun oynandı, ${right}/${all} adım beklendiği gibi`, tookOver:from => `${from} çalışamayınca devraldı`,
     needs:id => `önce şu görev bitmeli: ${id}`, testsOnly:'yalnızca test', approved:'yüksek riskli, yönetici onayladı', unapproved:'yüksek riskli, onayın gerekiyor',
+    unseen:"Ekran görüntülerinde değişikliğin kendisi görünmüyor. Birleştirmeden önce oyunda kendin bak.",
     saved:path => `Değişiklikler burada saklandı: ${path}`, shots:paths => `Ekran görüntüleri: ${paths}`,
     finalCheck:'Son kontrol geçti: önceki testler son halde de geçiyor.',
     tokens:(input, cached, output, calls) => `Token: ${input} giriş (${cached} önbellekten), ${output} çıkış, ${calls} AI çağrısı`,
@@ -139,6 +143,8 @@ const languages = {
       look:id => `node cli.mjs summary ${shortId(id)}`, notice:(done, attention) => [`${done} hedef bitti`, attention ? `${attention} hedef sana bakmayı bekliyor` : 'Hazır olduğunda dalları inceleyebilirsin'],
       noticeStopped:'İş listesi durdu'},
     progress:{
+      leftover:e => `Yarıda kesilen bir çalışmadan kalan boş çalışma kopyası silindi (${shortId(e.id)})`,
+      'leftover-kept':e => `Yarıda kesilen bir çalışmadan kalan kopyaya bakman gerekiyor: node cli.mjs clean ${shortId(e.id)}`,
       planning:e => `Planlanıyor (${e.model})`,
       manager:e => `${e.purpose === 'plan' ? 'Planlanıyor' : 'İnceleniyor'} (${e.model})`,
       'manager-failed':e => `${e.model} çalışamadı (${e.reason})`,
@@ -181,6 +187,7 @@ const turkishMessages = [
   ['Worker reported incomplete work', 'İşçi görevin tamamlanmadığını bildirdi'],
   ['Worker returned no verifiable completion status', 'İşçinin yanıtı okunamadı'],
   ['Changed-file limit exceeded', 'İzin verilenden fazla dosya değişti'],
+  ['Another Git command is using this working copy, or one was cut off a moment ago. Try again in a few minutes.', 'Bu çalışma kopyasını başka bir git komutu kullanıyor ya da az önce biri yarıda kesildi. Birkaç dakika sonra yeniden dene.'],
   ['Unexpected Git change. Inspect the worktree manually.', 'Beklenmeyen bir dosya değişikliği var. Çalışma klasörünü kendin incele.'],
   ['Manager call budget exhausted before review', 'İnceleme için yönetici çağrısı kalmadı'],
   ['Manager call budget exhausted', 'Yönetici çağrısı sınırı doldu'],
@@ -242,6 +249,7 @@ export function summarize(report, rows = [], language = 'en', place = null) {
     if (why && task.status !== 'done') lines.push(`             ${t.message(why)}`)
     const shots = [...(task.before?.shots ?? []), ...(task.shots ?? []), ...(task.play ? [task.play] : [])].flatMap(shot => shot.files ?? shot.file ?? []).map(file => `local/shots/${report.id}/${file}`)
     if (shots.length) lines.push(`             ${t.shots(shots.join(', '))}`)
+    if (task.status === 'done' && task.managerReview?.seen === false) lines.push(`             ${t.unseen}`)
     if (task.aside) lines.push(`             ${t.saved(`local/${task.aside}`)}`)
   }
   lines.push('')
@@ -271,7 +279,7 @@ export function cleanText(report, language = 'en') {
   const t = texts(language)
   if (!report.items.length) return t.clean.none
   const lines = report.items.map(item => {
-    const facts = [item.reason && (t.clean.reason[item.reason] ?? item.reason), item.patch && t.clean.patch(item.patch)].filter(Boolean)
+    const facts = [item.reason && (t.clean.reason[item.reason] ?? t.message(item.reason)), item.patch && t.clean.patch(item.patch)].filter(Boolean)
     return `  ${t.clean.result[item.result].padEnd(15)} ${item.id}  ${item.project}${facts.length ? `  (${facts.join('; ')})` : ''}`
   })
   const removable = report.items.filter(item => item.result === 'would-remove')

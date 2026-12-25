@@ -1,13 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, renameSync, rmSync, existsSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, renameSync, rmSync, existsSync, unlinkSync, utimesSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { main } from './cli.mjs'
 import { verifyImport, gutOutputErrors, embeddedFiles } from './goal.mjs'
 import { unwrap, runAi, measured } from './usage.mjs'
-import { cleanText, isQueueReport, languageKeys, progressLine } from './summary.mjs'
+import { cleanText, isQueueReport, languageKeys, progressLine, summaryFor } from './summary.mjs'
 import { plan, classify, modelLevel, requireManual } from './plan.mjs'
 import { collectContext, contextBlock, contextPathOk, limits, goalTerms } from './context.mjs'
 import { failureReason } from './failure.mjs'
@@ -1264,6 +1265,70 @@ test('clean can be repeated after the files could not be removed',async t=>{
   assert.equal(existsSync(done.worktree),false)
 })
 
+// What a run leaves behind that was killed while it planned: a worktree and branch without a queue.
+function leftover({local,git}, id = randomUUID()) {
+  const path = join(local,'worktrees',id), branch = `ai-goal/${id}`
+  git(['worktree','add','-q','-b',branch,'--',path,'HEAD'])
+  const own = name=>join(git(['rev-parse','--absolute-git-dir'],path).trim(),name)
+  const lock = (minutes = 10)=>{ writeFileSync(own('index.lock'),''); const at = Date.now()/1000-minutes*60; utimesSync(own('index.lock'),at,at) }
+  return {id,path,branch,own,lock,left:()=>[existsSync(path),git(['branch','--list',branch]).trim() !== '']}
+}
+
+test('the next job removes what a run killed while planning left behind',async t=>{
+  const f = managedFixture(t), {call,git,cwd,events} = f
+  writeFileSync(join(cwd,'.gitattributes'),'README.md text eol=lf\n'); git(['add','.']); git(['commit','-qm','Normalize'])
+  const [stale,half,edited,ahead,young] = Array.from({length:5},()=>leftover(f))
+  // Git was killed while it wrote its index: old lock, and a file that only seems to be edited.
+  stale.lock()
+  writeFileSync(join(stale.path,'README.md'),'original\r\n')
+  // Killed in the middle of the checkout: Git still marks the worktree as being made.
+  writeFileSync(half.own('locked'),'initializing\n'); unlinkSync(join(half.path,'README.md'))
+  writeFileSync(join(edited.path,'README.md'),'by hand\n')
+  writeFileSync(join(ahead.path,'README.md'),'by hand\n'); git(['commit','-qam','By hand'],ahead.path)
+  young.lock(0)
+  assert.match((await call(['clean',young.id,'--execute'])).items[0].reason,/Another Git command/)
+  assert.equal((await call([...managerGoal,'--execute'],team({plan:{tasks:[doc]}}))).result,'success')
+  assert.deepEqual([stale,half,edited,ahead,young].map(x=>x.left()),[[false,false],[false,false],[true,true],[true,true],[true,true]])
+  const told = phase=>events.filter(e=>e.phase === phase).map(e=>e.id).sort()
+  assert.deepEqual(told('leftover'),[stale.id,half.id].sort())
+  assert.deepEqual(told('leftover-kept'),[edited.id,ahead.id,young.id].sort())
+  assert.equal(readFileSync(join(edited.path,'README.md'),'utf8'),'by hand\n')
+})
+
+test('clean gets past an old Git lock and tells a real edit from an apparent one',async t=>{
+  const f = managedFixture(t), {call,git,cwd,gitRun} = f
+  writeFileSync(join(cwd,'.gitattributes'),'README.md text eol=lf\n'); git(['add','.']); git(['commit','-qm','Normalize'])
+  const item = leftover(f)
+  item.lock()
+  writeFileSync(join(item.path,'README.md'),'original\r\n')
+  assert.ok(git(['status','--porcelain'],item.path).includes('README.md'))
+  assert.throws(()=>gitRun(item.path,['add','-A']),/Git add failed\. Another Git command/)
+  assert.deepEqual((await call(['clean'])).items.map(i=>[i.id,i.result,i.patch]),[[item.id,'would-remove',undefined]])
+  assert.ok(existsSync(item.own('index.lock')))   // a preview changes nothing
+  assert.deepEqual((await call(['clean','--execute'])).items.map(i=>i.result),['removed'])
+  assert.deepEqual(item.left(),[false,false])
+  const failed = {items:[{id:'x',project:'p',result:'failed',reason:'Git add failed. Another Git command is using this working copy, or one was cut off a moment ago. Try again in a few minutes.'}]}
+  assert.match(cleanText(failed,'tr'),/başka bir git komutu kullanıyor/)
+})
+
+test('a saved plan whose worktree was cut off half-way can still run, also after a Git lock',async t=>{
+  const f = managedFixture(t), {call,local} = f
+  const saved = await call([...managerGoal,'--prepare'],team({plan:{tasks:[doc]}}))
+  assert.equal(saved.worktree,null)
+  const file = join(local,'queues',saved.id+'.json'), record = JSON.parse(readFileSync(file,'utf8'))
+  writeFileSync(file,JSON.stringify({...record,stop:{kind:'interrupted',task:'docs'}}))
+  const half = leftover(f,saved.id)
+  writeFileSync(half.own('locked'),'initializing\n'); unlinkSync(join(half.path,'README.md'))
+  assert.equal((await call(['resume',saved.id,'--execute'],team({plan:null}))).result,'success')
+  // Killed at work: the lock of the Git command that was running stays.
+  const g = managedFixture(t)
+  const cut = await g.call([...managerGoal,'--execute'],team({plan:{tasks:[doc]},review:()=>reject}))
+  assert.equal(cut.result,'blocked')
+  const own = join(g.git(['rev-parse','--absolute-git-dir'],cut.worktree).trim(),'index.lock')
+  writeFileSync(own,''); utimesSync(own,1e9,1e9)
+  assert.equal((await g.call(['resume',cut.id,'--execute'],team({plan:null}))).result,'success')
+})
+
 test('clean never touches a job branch checked out in the project',async t=>{
   const {call,git,cwd} = managedFixture(t)
   const done = await call([...managerGoal,'--execute'],team({plan:{tasks:[doc]}}))
@@ -1452,6 +1517,15 @@ test('the work list runs goals in turn and leaves the ones that need a person',a
   assert.deepEqual([planned.length,notices.length],[3,1])   // nothing was left to run
 })
 
+test('a list run without a terminal still says what it is doing',async t=>{
+  const {call} = managedFixture(t), lines = []
+  await call(['list','add',goalText(1),'--execute'])
+  t.mock.method(console,'error',line=>lines.push(JSON.parse(line).phase))
+  await call(['list','run','--execute'],team({plan:{tasks:[doc]}}),{},{progress:undefined,notify:()=>{}})
+  assert.equal(lines[0],'list-goal')
+  for (const phase of ['manager','planned','running','done']) assert.ok(lines.includes(phase),phase)
+})
+
 test('the work list stops when no model can run and continues from its place',async t=>{
   const {list,add,outcome,notices} = listFixture(t)
   await add(goalText(1),'accept'); await add(goalText(2),'broken'); await add(goalText(3),'accept')
@@ -1544,6 +1618,18 @@ test('the manager has the game played and reads what happened',async t=>{
   assert.deepEqual([done.tasks[0].play.files,done.tasks[0].managerPlay],[['regression-1-play-4.png'],walk])
 })
 
+test('the user is told when no picture shows the change itself',async t=>{
+  const unseen = 'The screenshots do not show the change itself', task = {...regression,dependsOn:[]}
+  for (const [seen,told] of [[false,true],[true,false],['no',false]]) {
+    const {done,local,seen:asked} = await lookJob(t,{reviews:[{...accept,seen}]})
+    assert.equal(done.result,'success',JSON.stringify(done.stop))
+    assert.match(asked.at(-1).prompt,/"seen": true if at least one picture/)
+    assert.match(asked[0].prompt,/only in a certain state/)
+    assert.equal(done.tasks.find(x=>x.id === task.id).managerReview.seen,seen === 'no' ? undefined : seen)
+    assert.equal(summaryFor(done,local).includes(unseen),told)
+  }
+})
+
 test('a play that breaks off is reported and rejects nothing',async t=>{
   const {local,cwd} = fixture(t)
   const go = execute=>playThrough({play:walk,cwd,dir:join(local,'plays','x'),shotDir:join(local,'shots','x'),name:'a-1',execute,tools:{godot:mockGodot,userData:join(local,'user')}})
@@ -1563,8 +1649,8 @@ test('play steps are data with limits',t=>{
   assert.deepEqual(readPlay(walk),walk)
   assert.deepEqual(readPlay(readPlay(walk)),walk)
   const steps = (...list)=>readPlay({steps:[{shot:true},...list]})
-  for (const step of [{check:'Shop',test:'exists'},{check:'/root/Main/HUD',property:'text',test:'==',value:'3 g'},{click:[1,2]},{wait:5}]) assert.ok(steps(step),JSON.stringify(step))
-  for (const step of [{press:['a'],seconds:9},{press:'a',seconds:1},{press:['a;b'],seconds:1},{click:[1.5,2]},{shot:'x.png'},{call:'queue_free'},{wait:1,set:2},
+  for (const step of [{set:'/root/GameState',property:'health',value:20},{set:'group:player',property:'position:x',value:1.5},{note:'Bar',property:'theme_override_styles/fill:bg_color:g'},{check:'Shop',test:'exists'},{check:'/root/Main/HUD',property:'text',test:'==',value:'3 g'},{click:[1,2]},{wait:5}]) assert.ok(steps(step),JSON.stringify(step))
+  for (const step of [{press:['a'],seconds:9},{press:'a',seconds:1},{press:['a;b'],seconds:1},{click:[1.5,2]},{shot:'x.png'},{call:'queue_free'},{wait:1,set:2},{set:'a',property:'x()',value:1},{note:'a',property:'../x'},{note:'a',property:'x/'},{note:'a',property:'x:a:b:c'},{set:'a',property:'x'},{set:'a',property:'x',value:[1]},{set:'../a',property:'x',value:1},{set:1,property:'x',value:1},
     {check:'../x',test:'exists'},{check:'a',property:'x()',test:'==',value:1},{check:'a',property:'x',test:'==',value:{}},{check:'a',property:'x',test:'increased',value:1}])
     assert.equal(steps(step),null,JSON.stringify(step))
   assert.equal(readPlay({steps:[{wait:1}]}),null)

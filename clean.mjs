@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { check } from './plan.mjs'
-import { gitStatus, objectId, worktreePath } from './worktree.mjs'
+import { freeIndex, gitStatus, hasEdits, objectId, worktreePath } from './worktree.mjs'
 
 // Removes the worktrees and ai-goal branches of old queues. On its own it takes only finished work
 // whose commits are on another branch. A queue named by ID may be anything, so its whole change is
@@ -19,15 +19,17 @@ function queueState(local, id) {
 
 // Every ai-goal branch of one project, with the worktree that has it checked out.
 function goalBranches(gitRun, root) {
-  const worktrees = new Map()
+  const worktrees = new Map(), unmade = new Set()
   let path
   for (const line of gitRun(root, ['worktree', 'list', '--porcelain']).split(/\r?\n/)) {
     if (line.startsWith('worktree ')) path = line.slice(9)
     else if (line.startsWith('branch refs/heads/')) worktrees.set(line.slice(18), path)
+    else if (line === 'locked initializing') unmade.add(path)   // Git was cut off while making it
   }
   return gitRun(root, ['for-each-ref', '--format=%(refname:short) %(objectname)', 'refs/heads/ai-goal/']).split(/\r?\n/)
     .map(line => line.split(' ')).filter(([branch, head]) => branchName.test(branch) && objectId.test(head))
     .map(([branch, head]) => ({id:branchName.exec(branch)[1], branch, head, path:worktrees.get(branch) ?? null}))
+    .map(item => ({...item, unmade:unmade.has(item.path)}))
 }
 
 function inspect(gitRun, local, project, item) {
@@ -36,11 +38,11 @@ function inspect(gitRun, local, project, item) {
   const present = item.path !== null && existsSync(item.path)
   // A person may have checked the branch out in the project itself or somewhere else.
   if (present && !samePath(item.path, worktreePath(local, item.id))) return {...out, blocker:'checked-out'}
-  const edited = present && gitStatus(gitRun, item.path).length > 0
+  const edited = present && !item.unmade && hasEdits(gitRun, item.path)
   const merged = gitRun(project.root, ['for-each-ref', '--contains', item.head, '--format=%(refname)', 'refs/heads/', 'refs/remotes/'])
     .split(/\r?\n/).some(ref => ref && !ref.startsWith('refs/heads/ai-goal/'))
-  const reason = !['success', 'partial', 'no-record'].includes(state) ? 'unfinished' : edited ? 'unsaved-edits' : merged ? null : 'not-merged'
-  return {...out, reason, present, base}
+  const unsafe = edited ? 'unsaved-edits' : merged ? null : 'not-merged'
+  return {...out, reason:!['success', 'partial', 'no-record'].includes(state) ? 'unfinished' : unsafe, unsafe, present, base}
 }
 
 // All committed and uncommitted changes since the queue's base, new files included.
@@ -62,6 +64,38 @@ function savePatch(gitRun, local, project, item, found) {
   return statSync(patch).size ? `removed/${name}` : null
 }
 
+// Nothing in the worktree is lost: `reason` is null, or its change was saved.
+function remove(gitRun, project, item, {present, reason}) {
+  if (item.path !== null) {
+    // Git refuses files whose recorded size is out of date as if they were edited. This records them again.
+    if (present && !item.unmade && !reason && gitStatus(gitRun, item.path).length) gitRun(item.path, ['add', '-u'])
+    // Without --force Git itself refuses a worktree with edits. One that Git never finished making needs it twice.
+    gitRun(project.root, ['worktree', 'remove', ...(item.unmade ? ['--force', '--force'] : reason ? ['--force'] : []), '--', item.path])
+  }
+  gitRun(project.root, ['branch', '-D', '--', item.branch])
+}
+
+// A run that was killed while it planned leaves a worktree and branch without a queue. The caller holds
+// the lock, so nothing uses them. Only what has no commit and no edit of its own goes; with `id` it is
+// the unfinished worktree of that queue. Never throws: the new job does not depend on it.
+export function removeLeftovers({project, local, gitRun, progress, id}) {
+  let items = []
+  try { items = goalBranches(gitRun, project.root) } catch {}
+  for (const item of items) {
+    try {
+      if (id === undefined ? item.path === null || queueState(local, item.id).state !== 'no-record' : item.id !== id) continue
+      const found = inspect(gitRun, local, project, item)
+      if (found.blocker || (id === undefined && !found.present)) continue
+      const reason = found.reason === 'unfinished' && id !== undefined ? found.unsafe : found.reason
+      if (!reason) {
+        if (found.present && !item.unmade) freeIndex(gitRun, item.path)
+        remove(gitRun, project, item, {present:found.present, reason:null})
+      }
+      progress({phase:reason ? 'leftover-kept' : 'leftover', id:item.id})
+    } catch { progress({phase:'leftover-kept', id:item.id}) }
+  }
+}
+
 export function clean({projects, local, gitRun, id, execute}) {
   check(id === undefined || branchName.test(`ai-goal/${id}`), 'Specify a valid queue ID')
   const items = []
@@ -69,14 +103,13 @@ export function clean({projects, local, gitRun, id, execute}) {
     if (!existsSync(project.root)) continue
     for (const item of goalBranches(gitRun, project.root)) {
       if (id !== undefined && item.id !== id) continue
-      const {blocker, reason, present, base, ...shown} = inspect(gitRun, local, project, item)
+      const {blocker, reason, unsafe:_, present, base, ...shown} = inspect(gitRun, local, project, item)
       if (blocker || (reason && id === undefined)) { items.push({...shown, result:'kept', reason:blocker ?? reason}); continue }
       if (!execute) { items.push({...shown, result:'would-remove', ...(reason ? {reason, patch:true} : {})}); continue }
       try {
+        if (present) freeIndex(gitRun, item.path)
         const patch = reason ? savePatch(gitRun, local, project, item, {present, base}) : null
-        // Without --force Git itself refuses a worktree with edits. A saved one may be forced.
-        if (item.path !== null) gitRun(project.root, ['worktree', 'remove', ...(reason ? ['--force'] : []), '--', item.path])
-        gitRun(project.root, ['branch', '-D', '--', item.branch])
+        remove(gitRun, project, item, {present, reason})
         items.push({...shown, result:'removed', head:item.head, ...(patch ? {patch:`local/${patch}`} : {})})
       } catch (error) {
         items.push({...shown, result:'failed', reason:error.constructor === Error && !error.code ? error.message : 'filesystem'})

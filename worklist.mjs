@@ -29,7 +29,7 @@ function write(local, items) {
 }
 
 // `goalRun(action, arg, project name, values, progress)` is goalCommand with the caller's settings.
-export async function listCommand({local, args, project, execute, goalRun, progress = () => {}, notice = () => {}}) {
+export async function listCommand({local, args, project, execute, goalRun, progress = event => console.error(JSON.stringify(event)), notice = () => {}}) {
   const [verb = 'show', arg] = args
   check(['show', 'add', 'remove', 'run'].includes(verb) && args.length === (['add', 'remove'].includes(verb) ? 2 : args.length ? 1 : 0),
     'Use list, list add "<goal>", list remove <number> or list run')

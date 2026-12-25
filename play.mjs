@@ -7,15 +7,17 @@ import { option } from './visual.mjs'
 
 // Playing the game for the manager's review (projects.json "play"). The manager writes a short list
 // of steps when it plans; after the tests pass play.gd carries them out in the running game and the
-// manager reads what happened. Steps are data: input, waiting, pictures and reading a property.
+// manager reads what happened. Steps are data: input, waiting, pictures, and reading or setting a property.
 export const maxSteps = 20
 export const maxPlaySeconds = 30
 const maxPictures = 3
 const tests = ['==', '!=', '<', '>', '<=', '>=', 'changed', 'same', 'increased', 'decreased']
 const target = /^(?:group:[\w-]{1,60}|\/root(?:\/[\w @.-]{1,60}){1,12}|\w[\w .-]{0,59})$/
-const property = /^[A-Za-z_]\w{0,60}(?::[A-Za-z_]\w{0,40})?$/
+// position:x, or a theme override such as theme_override_styles/fill:bg_color:g
+const property = /^[A-Za-z_]\w{0,60}(?:\/\w{1,60}){0,2}(?::[A-Za-z_]\w{0,40}){0,2}$/
 const action = /^[\w./-]{1,60}$/
 const duration = value => typeof value === 'number' && value >= 0.05 && value <= 5
+const plain = value => typeof value === 'boolean' || Number.isFinite(value) || (typeof value === 'string' && value.length <= 100)
 const keysOf = (step, ...keys) => Object.keys(step).sort().join() === keys.sort().join()
 
 function usable(step) {
@@ -26,13 +28,15 @@ function usable(step) {
     step.click.every(value => Number.isInteger(value) && value >= 0 && value <= 8000)
   if (Object.hasOwn(step, 'wait')) return keysOf(step, 'wait') && duration(step.wait)
   if (Object.hasOwn(step, 'shot')) return keysOf(step, 'shot') && step.shot === true
+  if (Object.hasOwn(step, 'set')) return keysOf(step, 'set', 'property', 'value') && typeof step.set === 'string' && target.test(step.set) &&
+    typeof step.property === 'string' && property.test(step.property) && plain(step.value)
   if (Object.hasOwn(step, 'note')) return keysOf(step, 'note', 'property') && target.test(step.note) && property.test(step.property)
   if (!Object.hasOwn(step, 'check') || typeof step.check !== 'string' || !target.test(step.check)) return false
   if (['exists', 'missing'].includes(step.test)) return keysOf(step, 'check', 'test')
   if (!tests.includes(step.test) || !property.test(step.property)) return false
   if (tests.indexOf(step.test) >= 6) return keysOf(step, 'check', 'property', 'test')
   return keysOf(step, 'check', 'property', 'test', 'value') &&
-    (typeof step.value === 'boolean' || Number.isFinite(step.value) || (typeof step.value === 'string' && step.value.length <= 100))
+    plain(step.value)
 }
 
 // null unless every step is usable: a list with a hole in it would prove nothing.
@@ -69,6 +73,9 @@ the main scene starts. Prefer a debug or level scene that needs no menu; the gam
 {"press":["move_right"],"seconds":1} holds input actions; {"click":[480,270]} clicks at viewport pixels; {"wait":0.5};
 {"note":"group:player","property":"position:x"} remembers a value; {"check":"group:player","property":"position:x","test":"increased"} compares with the
 note (increased, decreased, changed, same) or with "value" (==, !=, <, >, <=, >=); {"check":"ShopWindow","test":"exists"} or "missing"; {"shot":true} takes a picture, at most ${maxPictures}.
+{"set":"/root/GameState","property":"health","value":20} gives a number, true/false or text property another value. Use it only to reach a state that the change
+needs and that is slow to reach by playing (low health, an empty purse), then wait a moment.
+A method set_<property> of that node is used if there is one; otherwise a screen that waits for a signal may not notice, so check what it shows. Never set what the change itself should bring about.
 A node is named by "group:<group>", an absolute path from /root or its unique name. Read the scripts for real names; a wrong one proves nothing.
 Leave out tasks that only change tests, docs or rules that unit tests cover. This project has (data): ${JSON.stringify(help)}`
 
@@ -88,6 +95,7 @@ function emptyFolder(dir) {
 const instruction = (step, path) => step.press ? {do:'press', actions:step.press, seconds:step.seconds}
   : step.click ? {do:'click', x:step.click[0], y:step.click[1]} : step.wait ? {do:'wait', seconds:step.wait}
   : step.shot ? {do:'shot', path} : step.note ? {do:'note', node:step.note, property:step.property}
+  : step.set ? {do:'set', node:step.set, property:step.property, value:step.value}
   : {do:'look', node:step.check, property:step.property ?? '', test:step.test, value:step.value ?? null}
 
 // {steps:[{...step, ok?, value?, was?, error?}], files, errors, error?}. A play that could not run is

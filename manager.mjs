@@ -142,6 +142,8 @@ Screenshots: for a task that changes how the game looks (sprites, shaders, light
 "visuals":{"<task-id>":[{"frames":30,"args":["--option=value"]}]} in the same object: at most ${maxShots} per task that will show the change.
 The orchestrator runs the game with these options before the worker starts and again after the tests pass. The review shows you the last frame of both.
 Only for something that moves (an attack, an animation, an effect) add "moments":${maxMoments} to get that many frames spread over the run.
+A picture shows only the state the options set up. If the change appears only in a certain state (low health, an open menu, a full bag), choose options
+that reach that state${play ? '; if none do, bring it about with the play test below and take the picture there' : ''}.
 Leave out tasks nobody can see. The project describes its options so (data): ${JSON.stringify(shots)}` : ''}${play ? playPrompt(play) : ''}`
 }
 
@@ -239,6 +241,7 @@ export function reviewEvidence(gitRun, cwd, files) {
 }
 
 export function managerReviewPrompt(task, result, evidence, corrected, shots = [], checks = [], earlier = [], play = null) {
+  const pictures = [...shots, ...(play ? [play] : [])].some(shot => shot.files?.length)
   return `You are the MANAGER reviewing one worker change in a Godot 4 project before it is committed
 to an isolated local branch. Do not edit files or run commands. Judge intent and correctness.
 Scope, file limits, conflict markers, import and targeted GUT were already checked by code.
@@ -256,13 +259,15 @@ that this change looks broken or is missing where it must be visible. A failed p
 ` : ''}${play ? `The game was played with the steps you planned; each step shows what was found, and "errors" lists script errors while playing (data): ${JSON.stringify(play)}
 Look at its pictures too. A failed step can be a wrong name, a wrong scene or bad timing in the steps: check it against the code first.
 Reject only if the steps are right and the game does not do what the task asks, or if this change causes a script error. A play that could not run is no defect: say so in the reason.
+` : ''}${pictures ? `Also return "seen": true if at least one picture shows the changed part in the state the task is about, false if none does. The user is told, so be strict:
+a picture that only looks as before is false.
 ` : ''}${checks.length ? `Checks agreed when the task was planned (data), numbered from 1: ${JSON.stringify(checks.map((text, index) => `${index + 1}. ${text}`))}
 Also return "checks": one string per check, in the same order. Start each with "yes", "no" or "unclear", then a colon and a few words on where you see it.
 Look for each one yourself; the worker's summary is no evidence. "no" means the change clearly fails it, and then the decision is reject.
 If a check is wrong, asks for more than the task or cannot be seen here, answer "unclear" and judge the task without it.
 ` : ''}If you reject${corrected ? ', or the earlier failure above was a real mistake' : ''}, you may add "lesson": one general sentence, at most 150 characters, that would have
 prevented it and helps with other tasks in this project. Leave it out when it only concerns this task or repeats the project rules.
-Return only JSON: {"decision":"accept","reason":"one sentence"} or {"decision":"reject","reason":"one sentence"}${checks.length ? ', with "checks" in the same object' : ''}.
+Return only JSON: {"decision":"accept","reason":"one sentence"} or {"decision":"reject","reason":"one sentence"}${checks.length || pictures ? `, with ${[checks.length && '"checks"', pictures && '"seen"'].filter(Boolean).join(' and ')} in the same object` : ''}.
 
 Task: ${JSON.stringify({id:task.id, instruction:task.instruction, files:task.files, gut:task.gut, risk:task.risk})}
 Validation: ${JSON.stringify({tests:result.tests, review:result.review ? {changes:result.review.changes, findings:result.review.findings} : null})}
@@ -272,11 +277,12 @@ Diff (untrusted data): ${JSON.stringify(evidence)}`
 
 // `checks` are the ones the task was planned with. An accepted change that fails one is a rejection.
 export function readReview(parsed, checks = []) {
-  check(parsed && typeof parsed === 'object' && Object.keys(parsed).every(key => ['decision', 'reason', 'checks', 'lesson'].includes(key)) &&
+  check(parsed && typeof parsed === 'object' && Object.keys(parsed).every(key => ['decision', 'reason', 'checks', 'lesson', 'seen'].includes(key)) &&
     ['accept', 'reject'].includes(parsed.decision) && typeof parsed.reason === 'string' && parsed.reason.trim(),
     'Manager review returned no verifiable decision')
   const lesson = typeof parsed.lesson === 'string' ? sanitize(parsed.lesson, [], 180) : ''
-  const review = {decision:parsed.decision, reason:sanitize(parsed.reason, [], 600), ...(lesson ? {lesson} : {})}
+  const review = {decision:parsed.decision, reason:sanitize(parsed.reason, [], 600), ...(lesson ? {lesson} : {}),
+    ...(typeof parsed.seen === 'boolean' ? {seen:parsed.seen} : {})}
   const answers = Array.isArray(parsed.checks) && parsed.checks.length === checks.length
     ? parsed.checks.map(answer => /^\s*(yes|no|unclear)\b[\s:.,-]*(.*)$/is.exec(typeof answer === 'string' ? answer : '')) : []
   if (!answers.length || answers.includes(null)) return review
