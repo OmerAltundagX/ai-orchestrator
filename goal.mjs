@@ -12,6 +12,7 @@ import { parseReply, sanitize } from './sanitize.mjs'
 import { runAi } from './usage.mjs'
 import { readWeeklyLimit, validation, worker } from './process.mjs'
 import { toolsFor } from './project.mjs'
+import { shotOptions, takeShots } from './visual.mjs'
 import { byproduct, checkpoint, createWorktree, discardWorktree, setAside, gitCommand, gitStatus, inspectEdits, objectId,
   safeFile, translationOutput, verifyAiSettings, verifyRepository, worktreePath } from './worktree.mjs'
 
@@ -59,7 +60,8 @@ function report(queue, result, dryRun = false, cwd = null) {
     tasks: queue.tasks.map(task => ({
       ...task, ...queue.results[task.id], status: queue.results[task.id]?.status ?? 'pending',
       ...(queue.managed ? {managerRoute:queue.managed.routes[task.id] ?? null,
-        managerApproval:queue.managed.approvals[task.id] ?? null} : {})
+        managerApproval:queue.managed.approvals[task.id] ?? null,
+        ...(queue.managed.visuals?.[task.id] ? {managerShots:queue.managed.visuals[task.id]} : {})} : {})
     }))
   }
 }
@@ -476,12 +478,14 @@ export async function goalCommand({action, arg, values, project, findProject = (
         const context = collectContext(arg, trackedFiles(gitRun, source), source)
         progress({phase:'context', files:context.files.map(file => file.path), bytes:context.totalBytes, skipped:context.skipped})
         const reply = await askManager({settings, execute, cwd:source, purpose:'plan', id, progress, spend,
-          prompt:managerPlanPrompt(arg, maxTasks, context, {root:source, log:settings.log, config:settings.config})})
+          prompt:managerPlanPrompt(arg, maxTasks, context, {root:source, log:settings.log, config:settings.config,
+            shots:shotOptions(source, project)})})
         let decided
         try { decided = readManagerPlan(reply.reply, maxTasks, arg, project) }
         catch (error) { throw Error(error.message + (reply.reply === undefined ? '. Response: ' + reply.sample : '')) }
         tasks = decided.tasks
-        Object.assign(managed, {routes:decided.routes, approvals:decided.approvals})
+        Object.assign(managed, {routes:decided.routes, approvals:decided.approvals,
+          ...(Object.keys(decided.visuals).length ? {visuals:decided.visuals} : {})})
       }
       tasks ??= await decompose(source, arg, maxTasks, settings, execute, progress, gitRun, project)
       if (!direct) unchanged()
@@ -573,7 +577,7 @@ export async function goalCommand({action, arg, values, project, findProject = (
       const again = (next, phase, why) => {
         info = next
         Object.assign(result.runs.at(-1), {status:'failed', finished:new Date().toISOString()})
-        for (const key of ['managerReview', 'review', 'import', 'worker', 'summary']) delete result[key]
+        for (const key of ['managerReview', 'shots', 'review', 'import', 'worker', 'summary']) delete result[key]
         result.tests = []
         result.attempts++
         queue.attempts++
@@ -621,9 +625,21 @@ export async function goalCommand({action, arg, values, project, findProject = (
           if (queue.managed && files.length) {
             const spend = () => { check(queue.managed.calls < queue.managed.maxCalls, 'Manager call budget exhausted'); queue.managed.calls++; save() }
             const reviewed = fingerprint(cwd, files)
+            const shotDir = join(local, 'shots', id)
+            const wanted = queue.managed.visuals?.[task.id] ?? []
+            if (wanted.length) {
+              progress({phase:'shots', task:task.id, count:wanted.length})
+              checkDirectory(join(local, 'shots'))
+              result.shots = await takeShots({shots:wanted, cwd, dir:shotDir, name:`${task.id}-${result.attempts}`, execute,
+                tools:toolsFor(settings.config, project, env, local)})
+              save()
+            }
+            const shots = (result.shots ?? []).map(({file, ...shot}) => file ? {...shot, file:join(shotDir, file).replaceAll('\\', '/')} : shot)
+            const pictures = shots.flatMap(shot => shot.file ?? [])
             const {model, reply, sample} = await askManager({settings, execute, cwd, purpose:'review', id, progress, spend,
+              images:pictures.length ? {dir:shotDir, files:pictures} : null,
               prompt:managerReviewPrompt(task, result, reviewEvidence(gitRun, cwd,
-                files.filter(path => !translationOutput(task, path))), correction?.feedback)})
+                files.filter(path => !translationOutput(task, path))), correction?.feedback, shots)})
             try { result.managerReview = {model, ...readReview(reply)} }
             catch (error) { result.managerResponseSample = sample; save(); throw error }
             save()

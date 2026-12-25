@@ -24,7 +24,7 @@ export function godotPath(tools = {}) {
 // change the player's files nor meet another test run there. macOS has no such setting.
 const userData = tools => tools.userData ? [{[win ? 'APPDATA' : 'XDG_DATA_HOME']:tools.userData}] : []
 
-export function validation(action, arg, tools = {}) {
+export function validation(action, arg, tools = {}, options = []) {
   const godot = godotPath(tools)
   if (action === 'gut') {
     check(arg === undefined || /^test_[a-z0-9_]+$/.test(arg))
@@ -39,7 +39,7 @@ export function validation(action, arg, tools = {}) {
   if (action === 'visual') {
     check(tools.visual, 'No visual check is configured for this project (projects.json "visual")')
     check(arg === undefined || (/^[1-9]\d{0,2}$/.test(arg) && Number(arg)<=600))
-    return [bash, [tools.visual, arg || '120'], { GODOT: godot.replaceAll('\\','/') }]
+    return [bash, [tools.visual, arg || '120', ...options], { GODOT: godot.replaceAll('\\','/'), ...userData(tools)[0] }]
   }
   check(action === 'import' && arg === undefined)
   return [godot, ['--headless','--path','.','--import'], ...userData(tools)]
@@ -102,10 +102,12 @@ const claudeEnv = {CLAUDE_CODE_DISABLE_CLAUDE_MDS:'1', CLAUDE_CODE_DISABLE_AUTO_
 
 const claudeCli = win ? join(env.USERPROFILE ?? '','.local','bin','claude.exe') : 'claude'
 
-export function worker({provider, model, readOnly = false}) {
+// `images`: {dir, files} of screenshots a read-only manager should see. Claude opens them with Read,
+// Codex gets them attached.
+export function worker({provider, model, readOnly = false, images = null}) {
   if (provider === 'claude') return [claudeCli,
     ['-p','--model',model,'--permission-mode',readOnly ? 'default' : 'acceptEdits','--no-session-persistence',
-      '--output-format','json','--system-prompt',claudeSystem(readOnly),
+      '--output-format','json','--system-prompt',claudeSystem(readOnly),...(images ? ['--add-dir',images.dir] : []),
       '--strict-mcp-config','--disable-slash-commands','--setting-sources','project,local',
       '--tools',readOnly ? 'Read,Glob,Grep' : 'Read,Glob,Grep,Edit,Write',
       '--disallowed-tools',...(readOnly ? ['Edit','Write'] : []),'Bash','WebFetch','WebSearch','Agent','Task','NotebookEdit',
@@ -117,6 +119,7 @@ export function worker({provider, model, readOnly = false}) {
   // is "blocked by policy" under approval "never". Name the elevated sandbox Codex already set up.
   const args = ['-a','never','exec','-c','approval_policy="never"',
     ...(win ? ['-c','windows.sandbox="elevated"'] : []),'--ephemeral','--ignore-user-config','--no-subagents',
+    ...(images?.files ?? []).flatMap(file => ['-i',file]),
     '--sandbox',readOnly ? 'read-only' : 'workspace-write','--color','never','--json','--model',model,'-']
   return codexCli(args)
 }

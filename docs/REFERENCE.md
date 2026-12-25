@@ -19,7 +19,8 @@ Register projects in `local/projects.json`. A legacy `local/project.json` (`{"ro
       "sensitive": ["^src/net/"],
       "gutScript": "addons/gut/gut_cmdln.gd",
       "gutDirs": ["res://test"],
-      "visual": "tools/visual_check.sh"
+      "visual": "tools/visual_check.sh",
+      "visualHelp": "scripts/debug/map_check.gd"
     }
   }
 }
@@ -33,7 +34,8 @@ Every setting except `root` is optional:
 | `sensitive` | Generic Godot hot spots always make a task high risk: autoloads, `.tscn` scenes, saves, settings, config, controls, bindings, input maps and localization. These regular expressions add project-specific ones. |
 | `gutScript` | `addons/gut/gut_cmdln.gd`. |
 | `gutDirs` | The project's `.gutconfig.json`. |
-| `visual` | None. The `visual` command is then unavailable. |
+| `visual` | None. The `visual` command and screenshots in reviews are then unavailable. The script gets a frame count and options, and writes PNG frames to `test_frames/`, which the project should ignore in Git. |
+| `visualHelp` | None. A file whose leading comments list the script's options. The manager reads them, and the script's own leading comments, to choose scenes. |
 
 Workers may edit `.gd`, `.gd.uid`, `.tscn`, `.md`, `.json`, `.csv` and `.txt` files inside the editable scope, never `project.godot`, AGENTS.md or CLAUDE.md. Choose a project with `--project NAME` on `goal`, `manage`, `submit`, `task`, `health`, `gut`, `import` and `visual`. Without it the default project is used. A saved queue records its project and always resumes there. `quota`, `history` and `workers` cover all projects, because subscriptions are shared. `node $cli projects` lists the registered projects and whether each has `project.godot`, GUT, `.gutconfig.json`, Git, AGENTS.md and CLAUDE.md.
 
@@ -110,6 +112,7 @@ The manager is called read-only and returns JSON only. It receives the pre-colle
 - **Routing.** `routeTask` (plan.mjs) treats a proposal as advice. A tier above the rule estimate (`modelLevel`) needs a one-sentence reason from the manager and is capped one level above it (`tier-capped`). Without a reason the estimate applies (`tier-unjustified`), so simple tasks go to economic models. An ineligible provider falls back to the scheduler. Each provider's fair share of the rolling units follows its `remainingPercent`: 52% and 3% left give shares of about 95% and 5%. A provider too far above its share is swapped for the other when that one can serve the tier. With equal or unknown limits that is 50/50, and too far means more than 16 units ahead of the other. Each run records the proposal and any adjustment under `route`.
 - **Approval.** A high-risk task runs when the manager approved it (`approvedBy: "manager"`) or a human passes `--approve-task`. Approval never lowers risk or widens scope. Destructive, publishing, dependency and Git integration work is rejected by `requireManual` before any model sees it, and merging stays manual.
 - **Review.** After scope checks, automatic review, import and targeted GUT pass, the manager reviews the bounded diff (24 KB, withheld if it looks like a secret) and the worker summary as untrusted data. It rejects only real defects; minor gaps are accepted and named in the reason. `accept` checkpoints.
+- **Screenshots.** In a project with a `visual` script the manager names up to two scenes for each tested task that changes how the game looks (`managerShots` in the saved plan). After the tests pass, the script draws them in the worktree and the last frame of each is kept in `local/shots/<queue-id>`. The manager looks at them together with the diff. It rejects for a picture only when the change clearly looks broken or is missing. A picture that could not be taken is reported and does not stop the task. The game window opens for a few seconds, and each picture adds some input tokens to the review.
 - **Correction.** In a managed queue, a manager rejection, a failed targeted GUT run or Godot import errors give the worker one correction round per task. The worker gets the reason, repairs its own edits in the same scope, and runs one tier higher where the cap allows it. Everything is then validated and reviewed again. It uses one worker attempt and up to one more manager review, within the same budgets, and is recorded under `correction`. A second failure, an unchanged result or an exhausted budget stops the task. `diagnose` reports `stage: manager` for a rejection. Scope violations, timeouts, automatic review findings and unexpected Git changes are never corrected automatically.
 - **Failover.** In a managed queue, a worker that fails to run or start and leaves no edits is replaced once by the other provider at the same tier, if that provider is eligible. It uses one more worker attempt and is recorded under `failover`. The failed provider gets no more tasks during that run. A timeout is never retried.
 - **Set aside.** When a task stops for a reason of its own (rejected or failed twice, incomplete, blocked by automatic review) and other tasks are done or can still run, its edits are copied to `local/blocked/<queue-id>/<task>` (`files`, plus `changes.patch` for tracked files) and the worktree returns to the last commit. Independent tasks go on, and tasks that depend on it are skipped. The queue ends as `partial` with a nonzero exit. Otherwise the queue is `blocked` and the edits stay in the worktree. Timeouts, unexpected Git changes and failed manager calls always stop the whole queue.
@@ -157,7 +160,7 @@ The first executing task creates a local `ai-goal/<queue-id>` branch and a workt
 
 When a queue has no more tasks to run, the GUT selectors of every task committed before the final commit run once more on that commit, after a fresh import. The result is in `finalCheck`. If one fails, the queue is `blocked`, `diagnose` reports `stage: final-check`, and the commits stay on the branch. This uses no AI.
 
-GUT and import runs use their own Godot user folder, `local/godot-user/<project>`, on Windows and Linux. `user://` in a test therefore never reaches your saves or settings, and never meets the tests of another session. The visual check still uses your own folder.
+GUT, import and visual runs use their own Godot user folder, `local/godot-user/<project>`, on Windows and Linux. `user://` in a test therefore never reaches your saves or settings, and never meets the tests of another session.
 
 Godot creates a `.gd.uid` file beside each new script during import. It is committed with that script and does not count against the task's file limit. Commit the `.gd.uid` files of your existing scripts before the first goal, because any other new file stops the queue.
 
@@ -185,6 +188,6 @@ Start a new goal after resolving a blocked queue.
 
 `node $cli clean` lists the `ai-goal` branches and worktrees of every registered project, or of one with `--project NAME`, and says what would be removed. `clean --execute` removes only finished queues whose commits are on another local or remote-tracking branch and whose worktree has no uncommitted edits. A squashed or cherry-picked merge has other commits, so it counts as not merged.
 
-`clean <queue-id> --execute` removes that queue whatever its state. If it is unfinished, unmerged or has edits, everything since its base is first saved in `local/removed/<queue-id>.patch`, which `git apply` can restore on the same base. A branch checked out anywhere but in the queue's own worktree is never touched. Queue records, logs and `local/blocked` stay. A removed unfinished queue cannot be resumed.
+`clean <queue-id> --execute` removes that queue whatever its state. If it is unfinished, unmerged or has edits, everything since its base is first saved in `local/removed/<queue-id>.patch`, which `git apply` can restore on the same base. A branch checked out anywhere but in the queue's own worktree is never touched. Queue records, logs, `local/shots` and `local/blocked` stay. A removed unfinished queue cannot be resumed.
 
 The lock is shared by all projects, so one orchestrated job runs at a time. Git checks detect visible worktree and index changes. The CLIs and trusted local tools still share the machine and Git repository. Git cannot audit external side effects or contents beneath allowed generated directories. Local checkpoints indicate the recorded targeted checks passed. Broader regressions, visual quality, and live subscription behavior require separate verification.

@@ -18,7 +18,7 @@ const languages = {
     title:(done, all, project) => `${done} of ${plural(all, 'task')} done${project ? ` in ${project}` : ''}`,
     passed:count => `${plural(count, 'test')} passed`, corrected:'corrected once', tookOver:from => `took over from ${from}`,
     needs:id => `needs ${id}`, testsOnly:'tests only', approved:'high risk, approved by the manager', unapproved:'high risk, needs your approval',
-    saved:path => `Changes saved in ${path}`,
+    saved:path => `Changes saved in ${path}`, shots:paths => `Screenshots: ${paths}`,
     finalCheck:'Final check passed: earlier tests still pass on the last commit.',
     tokens:(input, cached, output, calls) => `Tokens: ${input} in (${cached} cached), ${output} out, ${plural(calls, 'AI call')}`,
     budget:(used, max) => `Budget: ${used} of ${max} attempts`, managerBudget:(used, max) => `, ${used} of ${max} manager calls`,
@@ -50,6 +50,7 @@ const languages = {
       manager:e => `${e.purpose === 'plan' ? 'Planning' : 'Reviewing'} with ${e.model}`,
       'manager-failed':e => `${e.model} could not run (${e.reason})`,
       recovered:e => `${e.task}: the last run was interrupted, starting this task again${e.path ? `. Partial changes saved in local/${e.path}` : ''}`,
+      shots:e => `${e.task}: taking ${plural(e.count, 'screenshot')} of the game for the review`,
       uncommitted:e => `${plural(e.files, 'uncommitted file')} in the project left alone. This job starts from the last commit`,
       overlap:e => `Also changed in your project, so merging may conflict: ${e.files.join(', ')}`,
       limits:e => `Weekly limit left: ${limitList(e.limits, left => left === null ? 'unknown' : `${left}%`)}`,
@@ -72,7 +73,7 @@ const languages = {
     title:(done, all, project) => `${done}/${all} görev bitti${project ? ` (proje: ${project})` : ''}`,
     passed:count => `${count} test geçti`, corrected:'bir kez düzeltildi', tookOver:from => `${from} çalışamayınca devraldı`,
     needs:id => `önce şu görev bitmeli: ${id}`, testsOnly:'yalnızca test', approved:'yüksek riskli, yönetici onayladı', unapproved:'yüksek riskli, onayın gerekiyor',
-    saved:path => `Değişiklikler burada saklandı: ${path}`,
+    saved:path => `Değişiklikler burada saklandı: ${path}`, shots:paths => `Ekran görüntüleri: ${paths}`,
     finalCheck:'Son kontrol geçti: önceki testler son halde de geçiyor.',
     tokens:(input, cached, output, calls) => `Token: ${input} giriş (${cached} önbellekten), ${output} çıkış, ${calls} AI çağrısı`,
     budget:(used, max) => `Kullanım: ${used}/${max} deneme`, managerBudget:(used, max) => `, ${used}/${max} yönetici çağrısı`,
@@ -104,6 +105,7 @@ const languages = {
       manager:e => `${e.purpose === 'plan' ? 'Planlanıyor' : 'İnceleniyor'} (${e.model})`,
       'manager-failed':e => `${e.model} çalışamadı (${e.reason})`,
       recovered:e => `${e.task}: önceki çalışma yarıda kesilmiş, görev baştan başlıyor${e.path ? `. Yarım değişiklikler burada saklandı: local/${e.path}` : ''}`,
+      shots:e => `${e.task}: inceleme için oyundan ${e.count} ekran görüntüsü alınıyor`,
       uncommitted:e => `Projede commit'lenmemiş ${e.files} dosya var, onlara dokunulmuyor. İş son commit'ten başlıyor`,
       overlap:e => `Bu dosyalar senin klasöründe de değişmiş, birleştirirken çakışabilir: ${e.files.join(', ')}`,
       limits:e => `Kalan haftalık limit: ${limitList(e.limits, left => left === null ? 'okunamadı' : `%${left}`)}`,
@@ -186,6 +188,8 @@ export function summarize(report, rows = [], language = 'en') {
     lines.push(`  ${(t.label[label] ?? label).padEnd(9)}  ${task.id}${facts.length ? `  (${facts.join('; ')})` : ''}`)
     const why = task.error ?? (report.stop?.task === task.id ? report.stop.message : undefined)
     if (why && task.status !== 'done') lines.push(`             ${t.message(why)}`)
+    const shots = (task.shots ?? []).filter(shot => shot.file).map(shot => `local/shots/${report.id}/${shot.file}`)
+    if (shots.length) lines.push(`             ${t.shots(shots.join(', '))}`)
     if (task.aside) lines.push(`             ${t.saved(`local/${task.aside}`)}`)
   }
   lines.push('')

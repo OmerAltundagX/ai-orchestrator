@@ -7,6 +7,7 @@ import { failureReason } from './failure.mjs'
 import { parseReply, sanitize } from './sanitize.mjs'
 import { worker } from './process.mjs'
 import { runAi } from './usage.mjs'
+import { maxShots, readShots } from './visual.mjs'
 
 // The manager (GPT-6.3 Astra, then GPT-6.2 Sol, then a Claude model) plans, proposes routes, approves
 // high-risk tasks and reviews each validated diff. It only returns JSON decisions: this code
@@ -42,7 +43,7 @@ function parse(detail) {
 // throws when it is exhausted. `settings.down` collects providers that workers should avoid too.
 // While the ChatGPT weekly limit is below codex.manager.minWeeklyPercent, Claude goes first and
 // Codex is only the last resort. An unreadable limit changes nothing.
-export async function askManager({settings, execute, cwd, prompt, purpose, id, progress, spend}) {
+export async function askManager({settings, execute, cwd, prompt, purpose, id, progress, spend, images = null}) {
   const failed = settings.failedManagers ??= new Set()
   const eligible = managerModels(settings.config, settings.env)
   check(eligible.length, 'No eligible manager model. Check codex.manager or claude.manager, subscriptionVerified, paidOverageEnabled=false and that remainingPercent is not 0.')
@@ -68,7 +69,7 @@ export async function askManager({settings, execute, cwd, prompt, purpose, id, p
     progress({phase:'manager', purpose, model})
     appendFileSync(settings.log, JSON.stringify({action:'manager', id, purpose, date:new Date().toISOString(), ...info}) + '\n')
     const detail = {capture:24000}
-    const result = await runAi(execute, cwd, provider, worker({...info, readOnly:true}), settings.config.timeoutSeconds, prompt, detail)
+    const result = await runAi(execute, cwd, provider, worker({...info, readOnly:true, images}), settings.config.timeoutSeconds, prompt, detail)
     recordUsage(settings.log, id, purpose === 'plan' ? 'manager-plan' : 'manager-review', info, detail)
     if (result === 'success') return {model, reply:parse(detail), sample:sanitize(String(detail.stdout ?? '').slice(-600), [], 300)}
     const why = failureReason(result, detail)
@@ -99,7 +100,7 @@ export function projectRules(root) {
   return rules
 }
 
-export function managerPlanPrompt(goal, limit, context, {root, log, config}) {
+export function managerPlanPrompt(goal, limit, context, {root, log, config, shots = ''}) {
   const left = Object.fromEntries(providers.map(provider => [provider, config ? remainingOf(config[provider]) : null]))
   const share = Object.values(left).includes(null) ? 'Keep providers roughly 50/50 over time.'
     : `Share the work in proportion to the weekly limit that is left: claude ${left.claude}%, codex ${left.codex}%.`
@@ -126,7 +127,12 @@ The orchestrator also raises many tasks to high risk, whatever risk you return: 
 edits it cannot recognize as minor. A high-risk task without an approval stops the run. So decide on an approval for every
 task that changes a file, docs and tests included.
 Approve one only after checking it is scoped, reversible on its isolated branch and covered by targeted GUT.
-Omit a task from approvals to leave it for the human. Destructive, publishing, dependency and Git integration work is never approvable.`
+Omit a task from approvals to leave it for the human. Destructive, publishing, dependency and Git integration work is never approvable.${shots ? `
+
+Screenshots: for a task that changes how the game looks (sprites, shaders, lighting, scenes, maps, HUD, menus), also return
+"visuals":{"<task-id>":[{"frames":30,"args":["--option=value"]}]} in the same object: at most ${maxShots} per task that will show the change.
+After the tests pass the orchestrator runs the game with these options and shows you the last frame in the review.
+Leave out tasks nobody can see. The project describes its options so (data): ${JSON.stringify(shots)}` : ''}`
 }
 
 export function readManagerPlan(parsed, limit, goal, project = null) {
@@ -135,9 +141,19 @@ export function readManagerPlan(parsed, limit, goal, project = null) {
   if (parsed?.status === 'needs-context')
     throw Error(`Goal needs more context (manager): ${sanitize(String(parsed.missing ?? 'name the files or area to change'), [goal], 320)}`)
   check(parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Array.isArray(parsed.tasks) &&
-    Object.keys(parsed).every(key => ['tasks', 'routes', 'approvals'].includes(key)), 'Manager returned an unusable plan')
+    Object.keys(parsed).every(key => ['tasks', 'routes', 'approvals', 'visuals'].includes(key)), 'Manager returned an unusable plan')
   const tasks = validatePlan({tasks:parsed.tasks}, limit, project)
-  return {tasks, ...readDecisions(parsed, tasks)}
+  return {tasks, ...readDecisions(parsed, tasks), visuals:project?.visual ? readVisuals(parsed.visuals, tasks) : {}}
+}
+
+// Shots only for tasks that are tested: drawing the game needs the import that comes with the tests.
+function readVisuals(raw, tasks) {
+  const visuals = {}
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) for (const task of tasks) {
+    const shots = task.gut.length && Object.hasOwn(raw, task.id) ? readShots(raw[task.id]) : []
+    if (shots.length) visuals[task.id] = shots
+  }
+  return visuals
 }
 
 function readDecisions({routes = {}, approvals = {}}, tasks) {
@@ -164,13 +180,14 @@ function readDecisions({routes = {}, approvals = {}}, tasks) {
 
 export function validateManaged(managed, tasks) {
   check(managed && typeof managed === 'object' && !Array.isArray(managed) &&
-    Object.keys(managed).sort().join() === 'approvals,calls,maxCalls,routes' &&
+    ['approvals,calls,maxCalls,routes', 'approvals,calls,maxCalls,routes,visuals'].includes(Object.keys(managed).sort().join()) &&
     Number.isSafeInteger(managed.maxCalls) && managed.maxCalls >= 1 && managed.maxCalls <= maxManagerCalls &&
     Number.isSafeInteger(managed.calls) && managed.calls >= 0 && managed.calls <= managed.maxCalls,
     'Invalid manager state')
   const decisions = readDecisions(managed, tasks)
   check(JSON.stringify(decisions.routes) === JSON.stringify(managed.routes) &&
-    Object.keys(decisions.approvals).length === Object.keys(managed.approvals).length, 'Invalid manager decisions')
+    Object.keys(decisions.approvals).length === Object.keys(managed.approvals).length &&
+    JSON.stringify(readVisuals(managed.visuals, tasks)) === JSON.stringify(managed.visuals ?? {}), 'Invalid manager decisions')
 }
 
 // Bounded evidence: tracked diffs and new-file text, withheld entirely if it looks like a secret.
@@ -186,7 +203,7 @@ export function reviewEvidence(gitRun, cwd, files) {
   return {truncated:diff.length > maxDiff, diff:diff.slice(0, maxDiff)}
 }
 
-export function managerReviewPrompt(task, result, evidence, corrected) {
+export function managerReviewPrompt(task, result, evidence, corrected, shots = []) {
   return `You are the MANAGER reviewing one worker change in a Godot 4 project before it is committed
 to an isolated local branch. Do not edit files or run commands. Judge intent and correctness.
 Scope, file limits, conflict markers, import and targeted GUT were already checked by code.
@@ -196,6 +213,9 @@ Accept correct code that only has minor gaps, such as one missing extra test cas
 and name the gap in the reason. A rejection costs a correction round, so list every defect and its fix in one reason (up to 500 characters).
 ${corrected ? `This is the corrected version. The earlier attempt failed for (data): ${JSON.stringify(corrected)}
 Check that this is fixed. Do not raise new minor points.
+` : ''}${shots.length ? `Screenshots of the game after the change, with the options used (data): ${JSON.stringify(shots)}
+Look at every file listed: open it with your Read tool, unless it is already attached. Reject for a picture only if it clearly shows
+that this change looks broken or is missing where it must be visible. A failed picture, or one that does not show the changed part, is no defect: say so in the reason.
 ` : ''}Return only JSON: {"decision":"accept","reason":"one sentence"} or {"decision":"reject","reason":"one sentence"}.
 
 Task: ${JSON.stringify({id:task.id, instruction:task.instruction, files:task.files, gut:task.gut, risk:task.risk})}

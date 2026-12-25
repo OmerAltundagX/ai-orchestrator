@@ -121,7 +121,7 @@ export function inspectEdits(gitRun, cwd, task, validation = false) {
   for (const entry of gitStatus(gitRun, cwd, true)) {
     const code = entry.slice(0, 2)
     const path = entry.slice(3)
-    if (validation && code === '!!' && (['.godot/', '.test-output/'].includes(path) || path.endsWith('.translation'))) continue
+    if (validation && code === '!!' && (['.godot/', '.test-output/', 'test_frames/'].includes(path) || path.endsWith('.translation'))) continue
     const uid = code === '??' && scriptUid(task, path)
     const translation = [' M', '??'].includes(code) && translationOutput(task, path)
     check(uid || translation || ([' M', '??'].includes(code) && task.files.includes(path)),

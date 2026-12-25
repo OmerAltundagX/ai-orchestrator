@@ -11,10 +11,11 @@ import { cleanText, isQueueReport, languageKeys, progressLine } from './summary.
 import { plan, classify, modelLevel } from './plan.mjs'
 import { collectContext, contextBlock, contextPathOk, limits, goalTerms } from './context.mjs'
 import { failureReason } from './failure.mjs'
-import { validatePlan, allowedPath } from './goal-plan.mjs'
+import { validatePlan, allowedPath, plannerPrompt } from './goal-plan.mjs'
 import { sanitize } from './sanitize.mjs'
 import { scanGodotOutput, stopChildren, validation, watchChildren, run, worker, weeklyRemaining, readCodexWeekly, claudeWeekly, readClaudeWeekly } from './process.mjs'
 import { gitCommand, createWorktree, setAside } from './worktree.mjs'
+import { readShots, shotOptions } from './visual.mjs'
 import { acquireLock, lockState, recordOwner, releaseLock } from './lock.mjs'
 import { spawn, spawnSync } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
@@ -1252,6 +1253,99 @@ test('clean never touches a job branch checked out in the project',async t=>{
     assert.deepEqual((await call(args)).items.map(i=>[i.result,i.reason]),[['kept','checked-out']])
   assert.equal(git(['branch','--show-current']).trim(),done.branch)
   assert.ok(existsSync(join(cwd,'README.md')))
+})
+
+// A project with a visual script. main() takes the working directory as a project without one, so
+// these tests call goalCommand, as the CLI does for a registered project.
+function visualFixture(t) {
+  const f = managedFixture(t)
+  writeFileSync(join(f.cwd,'tools/look.sh'),'#!/usr/bin/env bash\n# Draws one scene.\n#   --area=NAME   the area\n\necho\n')
+  writeFileSync(join(f.cwd,'.gitignore'),readFileSync(join(f.cwd,'.gitignore'),'utf8')+'test_frames/\n')
+  f.git(['add','.']); f.git(['commit','-qm','Add a visual script'])
+  const project = normalizeProject('default',{root:f.cwd,visual:'tools/look.sh'})
+  const go = (action,arg,values,execute)=>goalCommand({action,arg,values,project,local:f.local,execute,env:{},gitRun:f.gitRun,progress:e=>f.events.push(e)})
+  return {...f,go}
+}
+
+const lookShot = {frames:30,args:['--area=inn_yard','--hour=19']}
+async function lookJob(t,{draw = true,reviews = [accept],visuals = {regression:[lookShot,{frames:5,args:['; rm -rf /']}],docs:[lookShot]}} = {}) {
+  const task = {...regression,dependsOn:[]}
+  const f = visualFixture(t), seen = [], drawn = []
+  let round = 0
+  const fake = team({plan:{tasks:[doc,task],visuals,approvals:{docs:'ok',regression:'ok'},routes:{}},review:p=>p.includes('README.md') ? accept : reviews[round-1]})
+  const execute = async (dir,command,seconds,prompt,detail)=>{
+    if (!prompt && command[1][0] === 'tools/look.sh') {
+      drawn.push(command)
+      if (!draw) return 'failed'
+      mkdirSync(join(dir,'test_frames'))
+      for (const n of ['frame1.png','frame2.png','run.log']) writeFileSync(join(dir,'test_frames',n),n+round)
+      return 'success'
+    }
+    if (isManager(prompt)) seen.push({prompt,args:command[1]})
+    const result = await fake(dir,command,seconds,prompt,detail)
+    if (prompt && !isManager(prompt) && !prompt.includes('README.md')) writeFileSync(join(dir,'tests/test_time.gd'),`# round ${++round}\n`)
+    return result
+  }
+  const saved = await f.go('manage',managerGoal[1],{prepare:true},execute)
+  const done = await f.go('resume',saved.id,{execute:true},execute)
+  return {...f,seen,drawn,saved,done}
+}
+
+test('the manager sees screenshots of a task that changes the look',async t=>{
+  const good = await lookJob(t)
+  assert.equal(good.done.result,'success',JSON.stringify(good.done.stop))
+  assert.ok(good.seen[0].prompt.includes('--area=NAME') && good.seen[0].prompt.includes('"visuals"'))
+  // Unsafe options are dropped, and an untested task gets no picture.
+  assert.deepEqual(good.saved.tasks.map(x=>x.managerShots),[undefined,[lookShot]])
+  assert.deepEqual(good.drawn.map(c=>c[1]),[['tools/look.sh','30',...lookShot.args]])
+  const file = join(good.local,'shots',good.saved.id,'regression-1-1.png')
+  assert.equal(readFileSync(file,'utf8'),'frame2.png1')
+  const review = good.seen.at(-1)
+  assert.ok(review.prompt.includes('regression-1-1.png'))
+  assert.equal(review.args[review.args.indexOf('-i')+1],file.replaceAll('\\','/'))
+  assert.ok(!good.seen[1].args.includes('-i'))
+  assert.equal(existsSync(join(good.done.worktree,'test_frames')),false)
+})
+
+test('a correction is drawn again',async t=>{
+  const corrected = await lookJob(t,{reviews:[reject,accept]})
+  assert.equal(corrected.done.result,'success',JSON.stringify(corrected.done.stop))
+  assert.equal(readFileSync(join(corrected.local,'shots',corrected.saved.id,'regression-2-1.png'),'utf8'),'frame2.png2')
+})
+
+test('a failed screenshot is only reported',async t=>{
+  const failed = await lookJob(t,{draw:false})
+  assert.equal(failed.done.result,'success',JSON.stringify(failed.done.stop))
+  assert.match(failed.done.tasks[1].shots[0].error,/ended with failed/)
+  assert.ok(failed.seen.at(-1).prompt.includes('ended with failed') && !failed.seen.at(-1).args.includes('-i'))
+})
+
+test('unreadable screenshot choices are ignored',async t=>{
+  const none = await lookJob(t,{visuals:'nonsense'})
+  assert.deepEqual([none.done.result,none.drawn.length],['success',0])
+})
+
+test('planners are told the instruction limit, with room to spare',()=>{
+  const at = length=>({tasks:[{...doc,instruction:'Fix wording. '.padEnd(length,'x')}]})
+  assert.match(plannerPrompt('x',1,false),/at most 1200 characters[^]*at most 8\.[^]*at most 3 selectors/)
+  assert.equal(validatePlan(at(1500),1).length,1)
+  assert.throws(()=>validatePlan(at(1501),1),/Invalid task instruction/)
+})
+
+test('screenshot options are read from comments and checked',()=>{
+  assert.deepEqual(readShots([{frames:0,args:[]},{frames:5,args:['--a=$(x)']},{frames:5,args:['area']},{frames:5,args:['--ok'],x:1},null,
+    {frames:5,args:['--tour=10,8;30,8','--still']}]),[{frames:5,args:['--tour=10,8;30,8','--still']}])
+  assert.equal(readShots(Array(5).fill({frames:1,args:[]})).length,2)
+  assert.equal(shotOptions('.',{visual:null}),'')
+  const tools = {godot:mockGodot,visual:'tools/look.sh',userData:'D'}
+  const [,args,env] = validation('visual','30',tools,['--hour=19'])
+  assert.deepEqual(args,['tools/look.sh','30','--hour=19'])
+  assert.equal(env[process.platform === 'win32' ? 'APPDATA' : 'XDG_DATA_HOME'],'D')
+  const claude = worker({provider:'claude',model:'m',readOnly:true,images:{dir:'/shots',files:['/shots/a.png']}})[1]
+  assert.equal(claude[claude.indexOf('--add-dir')+1],'/shots')
+  const codex = worker({provider:'codex',model:'m',readOnly:true,images:{dir:'/shots',files:['/shots/a.png','/shots/b.png']}})[1]
+  assert.deepEqual(codex.filter((x,i)=>codex[i-1] === '-i'),['/shots/a.png','/shots/b.png'])
+  assert.equal(codex.at(-1),'-')
 })
 
 test('running processes are reported and can be stopped together',async()=>{

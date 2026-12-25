@@ -3,6 +3,9 @@ import { check, classify, complexity, requireManual, lowCostPath, testPath } fro
 import { contextBlock } from './context.mjs'
 import { excludedDirs } from './project.mjs'
 
+// Planners are told to stay under 1200, so a slightly long instruction does not cost a whole plan.
+export const maxInstruction = 1500
+
 export const maxFiles = 8
 export const taskId = /^[a-z][a-z0-9-]{0,31}$/
 export const gutSelector = /^test_[a-z0-9_]{1,80}$/
@@ -38,7 +41,7 @@ export function validatePlan(raw, limit, project = null) {
       'dependsOn,files,gut,id,instruction,maxChangedFiles,risk', 'Invalid task fields')
     const {id, instruction, dependsOn, files, maxChangedFiles, gut, risk} = task
     check(typeof id === 'string' && taskId.test(id) && !tasks.has(id), 'Invalid or duplicate task ID')
-    check(typeof instruction === 'string' && instruction.trim() && instruction.length <= 800 &&
+    check(typeof instruction === 'string' && instruction.trim() && instruction.length <= maxInstruction &&
       !/[\p{Cc}\p{Cf}]/u.test(instruction), 'Invalid task instruction')
     requireManual(instruction)
     check(Array.isArray(dependsOn) && dependsOn.length < limit &&
@@ -94,6 +97,11 @@ Future workers are allowed to make scoped edits. The orchestrator itself runs Go
 the targeted GUT selectors, so never tell a worker to run commands, scripts or tests.
 
 Plan a maximum of ${limit} tasks. Do not split simple tasks.
+Code checks these limits, and one broken limit makes the whole plan invalid:
+- "instruction": one line of at most 1200 characters.
+- "files": at most ${maxFiles}. "maxChangedFiles": from 1 to the number of files, or 0 without files.
+- "gut": at most 3 selectors, the most relevant ones, each a test script name such as "test_example" without path or extension.
+- "risk": "low", "routine" or "high".
 
 Documentation-only example:
 {"tasks":[{"id":"clarify-doc","instruction":"Improve one documentation paragraph for clarity, preserving its meaning.","dependsOn":[],"files":["docs/TESTING.md"],"maxChangedFiles":1,"gut":[],"risk":"low"}]}
