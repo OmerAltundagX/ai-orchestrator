@@ -602,6 +602,25 @@ export async function goalCommand({action, arg, values, project, findProject = (
       queue.stop = {kind:'interrupted', task:task.id}
       save()
       progress({phase:ready ? 'rechecking' : 'running', id, task:task.id, attempt:queue.attempts, ...(ready ? {} : info), risk:task.risk})
+      const shotDir = join(local, 'shots', id)
+      const wanted = task.files.length ? queue.managed?.visuals?.[task.id] ?? [] : []
+      const shoot = name => {
+        checkDirectory(join(local, 'shots'))
+        return takeShots({shots:wanted, cwd, dir:shotDir, name, execute, tools:toolsFor(settings.config, project, env, local)})
+      }
+      // How it looked before, for comparison. Without edits to compare against there is nothing to lose here.
+      if (previous?.before && (ready || previous.before.head === queue.head)) result.before = previous.before
+      else if (wanted.length && !ready) {
+        progress({phase:'shots-before', task:task.id, count:wanted.length})
+        const fresh = !queue.generated
+        queue.generated = true
+        save()
+        try {
+          await verifyImport(cwd, {}, execute, fresh, () => {}, toolsFor(settings.config, project, env, local))
+          result.before = {head:queue.head, shots:await shoot(`${task.id}-before`)}
+          save()
+        } catch {}   // the import after the worker reports what is wrong
+      }
       let files
       let correction
       const again = (next, phase, why) => {
@@ -662,22 +681,20 @@ export async function goalCommand({action, arg, values, project, findProject = (
           if (queue.managed && files.length) {
             const spend = () => { check(queue.managed.calls < queue.managed.maxCalls, 'Manager call budget exhausted'); queue.managed.calls++; save() }
             const reviewed = fingerprint(cwd, files)
-            const shotDir = join(local, 'shots', id)
-            const wanted = queue.managed.visuals?.[task.id] ?? []
             if (wanted.length) {
               progress({phase:'shots', task:task.id, count:wanted.length})
-              checkDirectory(join(local, 'shots'))
-              result.shots = await takeShots({shots:wanted, cwd, dir:shotDir, name:`${task.id}-${result.attempts}`, execute,
-                tools:toolsFor(settings.config, project, env, local)})
+              result.shots = await shoot(`${task.id}-${result.attempts}`)
               save()
             }
-            const shots = (result.shots ?? []).map(({file, ...shot}) => file ? {...shot, file:join(shotDir, file).replaceAll('\\', '/')} : shot)
-            const pictures = shots.flatMap(shot => shot.file ?? [])
+            const located = taken => taken.map(shot => shot.files ? {...shot, files:shot.files.map(file => join(shotDir, file).replaceAll('\\', '/'))} : shot)
+            const shots = located(result.shots ?? [])
+            const old = shots.length ? located((result.before?.shots ?? []).filter(shot => shot.files)) : []
+            const pictures = [...old, ...shots].flatMap(shot => shot.files ?? [])
             const checks = queue.managed.checks?.[task.id] ?? []
             const {model, reply, sample} = await askManager({settings, execute, cwd, purpose:'review', id, progress, spend,
               images:pictures.length ? {dir:shotDir, files:pictures} : null,
               prompt:managerReviewPrompt(task, result, reviewEvidence(gitRun, cwd,
-                files.filter(path => !translationOutput(task, path))), correction?.feedback ?? earlier?.feedback, shots, checks)})
+                files.filter(path => !translationOutput(task, path))), correction?.feedback ?? earlier?.feedback, shots, checks, old)})
             try { result.managerReview = {model, ...readReview(reply, checks)} }
             catch (error) { result.managerResponseSample = sample; save(); throw error }
             save()

@@ -5,11 +5,13 @@ import { secretText } from './context.mjs'
 import { validation } from './process.mjs'
 
 // Screenshots for the manager's review. The manager names the scenes when it plans, the project's
-// visual script (projects.json "visual") draws them after the tests pass, and the last frame of each
-// is kept in local/shots/<queue-id>. The script gets a frame count and options and must write PNG
+// visual script (projects.json "visual") draws them before the worker starts and again after the
+// tests pass, and the last frame of each, or up to three moments of a movement, is kept in
+// local/shots/<queue-id>. The script gets a frame count and options and must write PNG
 // frames to test_frames/ in the project folder.
 export const maxShots = 2
 export const maxShotFrames = 240
+export const maxMoments = 3
 const option = /^--[a-z][a-z0-9-]{0,40}(?:=[\w.,:;@+-]{1,100})?$/
 const framesDir = 'test_frames'
 
@@ -17,10 +19,11 @@ const framesDir = 'test_frames'
 export function readShots(raw) {
   if (!Array.isArray(raw)) return []
   return raw.filter(shot => shot && typeof shot === 'object' && !Array.isArray(shot) &&
-    Object.keys(shot).sort().join() === 'args,frames' &&
+    ['args,frames', 'args,frames,moments'].includes(Object.keys(shot).sort().join()) &&
+    (shot.moments === undefined || (Number.isInteger(shot.moments) && shot.moments >= 1 && shot.moments <= maxMoments)) &&
     Number.isInteger(shot.frames) && shot.frames >= 1 && shot.frames <= maxShotFrames &&
     Array.isArray(shot.args) && shot.args.length <= 12 && shot.args.every(arg => typeof arg === 'string' && option.test(arg)))
-    .slice(0, maxShots).map(({frames, args}) => ({frames, args:[...args]}))
+    .slice(0, maxShots).map(({frames, args, moments}) => ({frames, args:[...args], ...(moments > 1 ? {moments} : {})}))
 }
 
 // The leading comments of the visual script and of projects.json "visualHelp" describe the options.
@@ -50,20 +53,26 @@ function removeFrames(cwd) {
   rmdirSync(dir)
 }
 
+// Pictures spread evenly over the run, always with the last one.
+const pick = (files, count) => [...new Set(Array.from({length:count}, (_, n) => files[Math.ceil(files.length * (n + 1) / count) - 1]))]
+
 // Takes the shots one after another. A failed one is reported to the manager, not treated as a defect.
 export async function takeShots({shots, cwd, dir, name, execute, tools}) {
   const taken = []
-  for (const [index, {frames, args}] of shots.entries()) {
+  for (const [index, {frames, args, moments = 1}] of shots.entries()) {
     const shot = {frames, args}
     try {
       removeFrames(cwd)   // left by an interrupted run
       const detail = {capture:4000}
       const result = await execute(cwd, validation('visual', String(frames), tools, args), 180, undefined, detail)
-      const last = existsSync(join(cwd, framesDir)) ? readdirSync(join(cwd, framesDir)).filter(file => /\.png$/i.test(file)).sort().at(-1) : null
-      check(result === 'success' && last, result === 'success' ? 'No frame was written' : `The visual script ended with ${result}`)
+      const written = existsSync(join(cwd, framesDir)) ? readdirSync(join(cwd, framesDir)).filter(file => /\.png$/i.test(file)).sort() : []
+      check(result === 'success' && written.length, result === 'success' ? 'No frame was written' : `The visual script ended with ${result}`)
       mkdirSync(dir, {recursive:true})
-      copyFileSync(join(cwd, framesDir, last), join(dir, `${name}-${index + 1}.png`))
-      shot.file = `${name}-${index + 1}.png`
+      shot.files = pick(written, moments).map((file, n) => {
+        const kept = `${name}-${index + 1}${moments > 1 ? 'abc'[n] : ''}.png`
+        copyFileSync(join(cwd, framesDir, file), join(dir, kept))
+        return kept
+      })
     } catch (error) { shot.error = error.constructor === Error && !error.code ? error.message : 'Filesystem failure' }
     finally { try { removeFrames(cwd) } catch {} }
     taken.push(shot)

@@ -17,7 +17,7 @@ import { stopCause } from './monitor.mjs'
 import { readManagerPlan, readReview } from './manager.mjs'
 import { scanGodotOutput, stopChildren, validation, watchChildren, run, worker, weeklyRemaining, readCodexWeekly, claudeWeekly, readClaudeWeekly } from './process.mjs'
 import { gitCommand, createWorktree, setAside } from './worktree.mjs'
-import { readShots, shotOptions } from './visual.mjs'
+import { readShots, shotOptions, takeShots } from './visual.mjs'
 import { acquireLock, lockState, recordOwner, releaseLock } from './lock.mjs'
 import { spawn, spawnSync } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
@@ -1300,12 +1300,15 @@ test('the manager sees screenshots of a task that changes the look',async t=>{
   assert.ok(good.seen[0].prompt.includes('--area=NAME') && good.seen[0].prompt.includes('"visuals"'))
   // Unsafe options are dropped, and an untested task gets no picture.
   assert.deepEqual(good.saved.tasks.map(x=>x.managerShots),[undefined,[lookShot]])
-  assert.deepEqual(good.drawn.map(c=>c[1]),[['tools/look.sh','30',...lookShot.args]])
+  assert.deepEqual(good.drawn.map(c=>c[1]),Array(2).fill(['tools/look.sh','30',...lookShot.args]))
   const file = join(good.local,'shots',good.saved.id,'regression-1-1.png')
   assert.equal(readFileSync(file,'utf8'),'frame2.png1')
   const review = good.seen.at(-1)
   assert.ok(review.prompt.includes('regression-1-1.png'))
-  assert.equal(review.args[review.args.indexOf('-i')+1],file.replaceAll('\\','/'))
+  const attached = review.args.filter((_,n)=>review.args[n-1] === '-i')
+  assert.deepEqual(attached.map(a=>a.split('/').at(-1)),['regression-before-1.png','regression-1-1.png'])
+  assert.equal(readFileSync(attached[0],'utf8'),'frame2.png0')
+  assert.match(review.prompt,/The same views before the change .*regression-before-1\.png/)
   assert.ok(!good.seen[1].args.includes('-i'))
   assert.equal(existsSync(join(good.done.worktree,'test_frames')),false)
 })
@@ -1314,12 +1317,30 @@ test('a correction is drawn again',async t=>{
   const corrected = await lookJob(t,{reviews:[reject,accept]})
   assert.equal(corrected.done.result,'success',JSON.stringify(corrected.done.stop))
   assert.equal(readFileSync(join(corrected.local,'shots',corrected.saved.id,'regression-2-1.png'),'utf8'),'frame2.png2')
+  assert.equal(corrected.drawn.length,3)   // before, first version, corrected version
+})
+
+test('several moments of a movement are kept in order',async t=>{
+  const {cwd,local} = fixture(t), dir = join(local,'shots','x')
+  const draw = count=>async root=>{
+    mkdirSync(join(root,'test_frames'))
+    for (let n = 1; n <= count; n++) writeFileSync(join(root,'test_frames',`f${String(n).padStart(3,'0')}.png`),String(n))
+    return 'success'
+  }
+  const take = (count,moments,name)=>takeShots({shots:readShots([{frames:9,args:[],moments}]),cwd,dir,name,execute:draw(count),tools:{godot:mockGodot,visual:'tools/look.sh'}})
+  const [three] = await take(9,3,'a')
+  assert.deepEqual(three.files,['a-1a.png','a-1b.png','a-1c.png'])
+  assert.deepEqual(three.files.map(f=>readFileSync(join(dir,f),'utf8')),['3','6','9'])
+  assert.deepEqual((await take(1,3,'b'))[0].files,['b-1a.png'])
+  assert.deepEqual((await take(9,1,'c'))[0].files,['c-1.png'])
+  assert.deepEqual(readShots([{frames:9,args:[],moments:4},{frames:9,args:[],moments:0}]),[])
 })
 
 test('a failed screenshot is only reported',async t=>{
   const failed = await lookJob(t,{draw:false})
   assert.equal(failed.done.result,'success',JSON.stringify(failed.done.stop))
   assert.match(failed.done.tasks[1].shots[0].error,/ended with failed/)
+  assert.ok(!failed.seen.at(-1).prompt.includes('The same views before'))
   assert.ok(failed.seen.at(-1).prompt.includes('ended with failed') && !failed.seen.at(-1).args.includes('-i'))
 })
 

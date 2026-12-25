@@ -56,6 +56,7 @@ const languages = {
       reopened:e => `Continuing a stopped job${e.reason ? `. It stopped because: ${e.reason}` : ''}`,
       rechecking:e => `${e.task}: checking the finished changes again, without a worker`,
       shots:e => `${e.task}: taking ${plural(e.count, 'screenshot')} of the game for the review`,
+      'shots-before':e => `${e.task}: taking ${plural(e.count, 'screenshot')} of the game before the change`,
       uncommitted:e => `${plural(e.files, 'uncommitted file')} in the project left alone. This job starts from the last commit`,
       overlap:e => `Also changed in your project, so merging may conflict: ${e.files.join(', ')}`,
       limits:e => `Weekly limit left: ${limitList(e.limits, left => left === null ? 'unknown' : `${left}%`)}`,
@@ -115,6 +116,7 @@ const languages = {
       reopened:e => `Duran işe devam ediliyor${e.reason ? `. Durma nedeni: ${e.reason}` : ''}`,
       rechecking:e => `${e.task}: hazır değişiklikler yeniden denetleniyor, işçi çalışmıyor`,
       shots:e => `${e.task}: inceleme için oyundan ${e.count} ekran görüntüsü alınıyor`,
+      'shots-before':e => `${e.task}: değişiklikten önce oyundan ${e.count} ekran görüntüsü alınıyor`,
       uncommitted:e => `Projede commit'lenmemiş ${e.files} dosya var, onlara dokunulmuyor. İş son commit'ten başlıyor`,
       overlap:e => `Bu dosyalar senin klasöründe de değişmiş, birleştirirken çakışabilir: ${e.files.join(', ')}`,
       limits:e => `Kalan haftalık limit: ${limitList(e.limits, left => left === null ? 'okunamadı' : `%${left}`)}`,
@@ -199,7 +201,7 @@ export function summarize(report, rows = [], language = 'en') {
     lines.push(`  ${(t.label[label] ?? label).padEnd(9)}  ${task.id}${facts.length ? `  (${facts.join('; ')})` : ''}`)
     const why = task.error ?? (report.stop?.task === task.id ? report.stop.message : undefined)
     if (why && task.status !== 'done') lines.push(`             ${t.message(why)}`)
-    const shots = (task.shots ?? []).filter(shot => shot.file).map(shot => `local/shots/${report.id}/${shot.file}`)
+    const shots = [...(task.before?.shots ?? []), ...(task.shots ?? [])].flatMap(shot => shot.files ?? shot.file ?? []).map(file => `local/shots/${report.id}/${file}`)
     if (shots.length) lines.push(`             ${t.shots(shots.join(', '))}`)
     if (task.aside) lines.push(`             ${t.saved(`local/${task.aside}`)}`)
   }

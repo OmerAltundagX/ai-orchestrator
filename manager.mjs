@@ -7,7 +7,7 @@ import { failureReason } from './failure.mjs'
 import { parseReply, sanitize } from './sanitize.mjs'
 import { worker } from './process.mjs'
 import { runAi } from './usage.mjs'
-import { maxShots, readShots } from './visual.mjs'
+import { maxMoments, maxShots, readShots } from './visual.mjs'
 
 // The manager (GPT-6.3 Astra, then GPT-6.2 Sol, then a Claude model) plans, proposes routes, approves
 // high-risk tasks and reviews each validated diff. It only returns JSON decisions: this code
@@ -137,7 +137,8 @@ Do not repeat what code checks anyway (scope, import, passing tests), and do not
 
 Screenshots: for a task that changes how the game looks (sprites, shaders, lighting, scenes, maps, HUD, menus), also return
 "visuals":{"<task-id>":[{"frames":30,"args":["--option=value"]}]} in the same object: at most ${maxShots} per task that will show the change.
-After the tests pass the orchestrator runs the game with these options and shows you the last frame in the review.
+The orchestrator runs the game with these options before the worker starts and again after the tests pass. The review shows you the last frame of both.
+Only for something that moves (an attack, an animation, an effect) add "moments":${maxMoments} to get that many frames spread over the run.
 Leave out tasks nobody can see. The project describes its options so (data): ${JSON.stringify(shots)}` : ''}`
 }
 
@@ -224,7 +225,7 @@ export function reviewEvidence(gitRun, cwd, files) {
   return {truncated:diff.length > maxDiff, diff:diff.slice(0, maxDiff)}
 }
 
-export function managerReviewPrompt(task, result, evidence, corrected, shots = [], checks = []) {
+export function managerReviewPrompt(task, result, evidence, corrected, shots = [], checks = [], earlier = []) {
   return `You are the MANAGER reviewing one worker change in a Godot 4 project before it is committed
 to an isolated local branch. Do not edit files or run commands. Judge intent and correctness.
 Scope, file limits, conflict markers, import and targeted GUT were already checked by code.
@@ -234,8 +235,10 @@ Accept correct code that only has minor gaps, such as one missing extra test cas
 and name the gap in the reason. A rejection costs a correction round, so list every defect and its fix in one reason (up to 500 characters).
 ${corrected ? `This is the corrected version. The earlier attempt failed for (data): ${JSON.stringify(corrected)}
 Check that this is fixed. Do not raise new minor points.
-` : ''}${shots.length ? `Screenshots of the game after the change, with the options used (data): ${JSON.stringify(shots)}
-Look at every file listed: open it with your Read tool, unless it is already attached. Reject for a picture only if it clearly shows
+` : ''}${shots.length ? `Screenshots of the game after the change, with the options used and the frames in order (data): ${JSON.stringify(shots)}
+${earlier.length ? `The same views before the change (data): ${JSON.stringify(earlier)}
+Compare them: what should have changed must differ, and the rest must look as before. Small differences from movement or randomness are normal.
+` : ''}Look at every file listed: open it with your Read tool, unless it is already attached. Reject for a picture only if it clearly shows
 that this change looks broken or is missing where it must be visible. A failed picture, or one that does not show the changed part, is no defect: say so in the reason.
 ` : ''}${checks.length ? `Checks agreed when the task was planned (data), numbered from 1: ${JSON.stringify(checks.map((text, index) => `${index + 1}. ${text}`))}
 Also return "checks": one string per check, in the same order. Start each with "yes", "no" or "unclear", then a colon and a few words on where you see it.
