@@ -157,6 +157,8 @@ The first executing task creates a local `ai-goal/<queue-id>` branch and a workt
 
 When a queue has no more tasks to run, the GUT selectors of every task committed before the final commit run once more on that commit, after a fresh import. The result is in `finalCheck`. If one fails, the queue is `blocked`, `diagnose` reports `stage: final-check`, and the commits stay on the branch. This uses no AI.
 
+GUT and import runs use their own Godot user folder, `local/godot-user/<project>`, on Windows and Linux. `user://` in a test therefore never reaches your saves or settings, and never meets the tests of another session. The visual check still uses your own folder.
+
 Godot creates a `.gd.uid` file beside each new script during import. It is committed with that script and does not count against the task's file limit. Commit the `.gd.uid` files of your existing scripts before the first goal, because any other new file stops the queue.
 
 Godot also compiles a translation CSV into `name.<locale>.translation` files beside it. When a task has the CSV in scope, these files are committed with it, do not count against the file limit and are left out of the manager's review, because they are binary. Workers and plans name only the CSV. Compiled files that the project ignores in Git stay uncommitted, and any other changed `.translation` file stops the queue.
@@ -173,6 +175,16 @@ node $cli visual 30 --execute --approve
 
 Queues live in ignored `local/queues`. Treat them as private. They contain task instructions, scopes, bounded redacted worker summaries, validation exit codes and counts, and checkpoint IDs. Dependent tasks receive only their direct prerequisites' sanitized summaries and structured results. Worker text is untrusted and cannot change the queue, choose a command, or approve a task. Redaction is pattern-based. Keep secrets out of goals and tasks.
 
-A clean worker failure can be retried by resuming while budget remains. A timeout, interrupted attempt, unexpected change, failed validation (after the one correction round in a managed queue), or failed checkpoint blocks further automation and preserves the worktree for review. See Set aside for the managed queues that go on. Check for surviving processes and partial edits before manually clearing a stale empty `local/lock`. Start a new goal after resolving a blocked queue. Leave branch and worktree cleanup to the operator.
+A clean worker failure can be retried by resuming while budget remains. A timeout, unexpected change, failed validation (after the one correction round in a managed queue), or failed checkpoint blocks further automation and preserves the worktree for review. See Set aside for the managed queues that go on.
+
+An interrupted run (Ctrl+C, a closed terminal, a computer switched off) can be resumed. `resume <id> --execute` saves the partial edits in `local/blocked/<queue-id>/<task>-interrupted-<n>`, returns the worktree to the last commit and repeats the task. The interrupted attempt still counts against the budget. Edits outside the task's scope or an unfinished commit still stop for a person. `local/lock` names the process that holds it and the processes that one started. The next run takes over a lock whose processes are all gone. Clear it by hand only if it has no `owner.json` and nothing is running.
+
+Start a new goal after resolving a blocked queue.
+
+### Cleaning up
+
+`node $cli clean` lists the `ai-goal` branches and worktrees of every registered project, or of one with `--project NAME`, and says what would be removed. `clean --execute` removes only finished queues whose commits are on another local or remote-tracking branch and whose worktree has no uncommitted edits. A squashed or cherry-picked merge has other commits, so it counts as not merged.
+
+`clean <queue-id> --execute` removes that queue whatever its state. If it is unfinished, unmerged or has edits, everything since its base is first saved in `local/removed/<queue-id>.patch`, which `git apply` can restore on the same base. A branch checked out anywhere but in the queue's own worktree is never touched. Queue records, logs and `local/blocked` stay. A removed unfinished queue cannot be resumed.
 
 The lock is shared by all projects, so one orchestrated job runs at a time. Git checks detect visible worktree and index changes. The CLIs and trusted local tools still share the machine and Git repository. Git cannot audit external side effects or contents beneath allowed generated directories. Local checkpoints indicate the recorded targeted checks passed. Broader regressions, visual quality, and live subscription behavior require separate verification.

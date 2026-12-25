@@ -345,6 +345,30 @@ async function validateTask(cwd, task, queue, result, execute, gitRun, save, too
   return files
 }
 
+// Makes an interrupted queue resumable. The caller holds the lock, so the process that ran it is gone.
+// The unfinished attempt stays counted and its edits are saved before the worktree returns to the last
+// commit. Anything outside the task's scope still stops here for a person.
+function recoverInterrupted({queue, gitRun, root, cwd, local, save, progress}) {
+  const task = queue.tasks.find(task => task.id === queue.stop.task)
+  const result = queue.results[task?.id]
+  if (result?.status !== 'running') {
+    check(task && !queue.worktree && !existsSync(cwd), 'Queue was interrupted while its worktree was made. Review it manually.')
+    delete queue.stop
+    return save()
+  }
+  verifyRepository(gitRun, cwd, queue.branch, queue.head, root)
+  const path = inspectEdits(gitRun, cwd, task, true).length ? `${asidePath(queue.id, task.id)}-interrupted-${result.attempts}` : null
+  if (path) {
+    checkDirectory(join(local, 'blocked'))
+    setAside(gitRun, cwd, task, join(local, ...path.split('/')))
+  }
+  result.status = 'failed'
+  Object.assign(result.runs?.at(-1) ?? {}, {status:'failed', finished:new Date().toISOString()})
+  queue.stop = {kind:'retry', task:task.id, message:'The run was interrupted'}
+  save()
+  progress({phase:'recovered', id:queue.id, task:task.id, path})
+}
+
 // `project` is the selected project (project.mjs); `findProject` resolves a saved queue's project.
 export async function goalCommand({action, arg, values, project, findProject = () => project, local, execute, env,
   gitRun = gitCommand, readWeekly = readWeeklyLimit, progress = event => console.error(JSON.stringify(event))}) {
@@ -381,7 +405,10 @@ export async function goalCommand({action, arg, values, project, findProject = (
     root = project.root
     validateQueue(queue, id, project)
     if (!values.execute) return report(queue, 'preview', true, cwd)
-    check(!queue.stop || !['interrupted', 'blocked'].includes(queue.stop.kind),
+    check(!queue.worktree || existsSync(cwd) || queue.tasks.every(task => queue.results[task.id]?.status === 'done'),
+      'The worktree of this queue was removed. Start a new goal.')
+    if (queue.stop?.kind === 'interrupted') recoverInterrupted({queue, gitRun, root, cwd, local, save, progress})
+    check(!queue.stop || queue.stop.kind !== 'blocked',
       'Queue is blocked. Review local state and worktree manually.')
     check(!Object.values(queue.results).some(result => ['running','blocked'].includes(result.status) && !result.aside),
       'Queue has an interrupted or blocked attempt. Review worktree manually.')
@@ -589,7 +616,7 @@ export async function goalCommand({action, arg, values, project, findProject = (
           if (correction) settle(!same(correction.files, inspectEdits(gitRun, cwd, task, true)) ||
             !same(correction.hashes, fingerprint(cwd, correction.files)), correction.reason + '. The correction changed nothing.')
           files = await validateTask(cwd, task, queue, result, execute, gitRun, save,
-            toolsFor(settings.config, project, env), join(local, 'logs', id))
+            toolsFor(settings.config, project, env, local), join(local, 'logs', id))
           verifyRepository(gitRun, cwd, queue.branch, queue.head, root)
           if (queue.managed && files.length) {
             const spend = () => { check(queue.managed.calls < queue.managed.maxCalls, 'Manager call budget exhausted'); queue.managed.calls++; save() }
@@ -693,7 +720,7 @@ export async function goalCommand({action, arg, values, project, findProject = (
     save()
     try {
       verifyRepository(gitRun, cwd, queue.branch, queue.head, root)
-      await finalCheck(cwd, queue, execute, gitRun, save, toolsFor(settings.config, project, env), join(local, 'logs', id))
+      await finalCheck(cwd, queue, execute, gitRun, save, toolsFor(settings.config, project, env, local), join(local, 'logs', id))
       verifyRepository(gitRun, cwd, queue.branch, queue.head, root)
       if (aside) queue.stop = {kind:'partial', task:aside.id, message:queue.results[aside.id].error}
       else delete queue.stop

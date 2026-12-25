@@ -80,10 +80,12 @@ export function describeProjects(registry, isFile = path => existsSync(path)) {
   }))
 }
 
-// Machine tools plus the project's GUT and visual settings, for process.mjs `validation`.
-export function toolsFor(config, project, env = process.env) {
+// Machine tools plus the project's GUT and visual settings, for process.mjs `validation`. With `local`,
+// tests and imports keep Godot's user data in local/godot-user/<project>.
+export function toolsFor(config, project, env = process.env, local = null) {
   const godot = config?.godot
   check(godot === undefined || godot === null || (typeof godot === 'string' && isAbsolute(godot)),
     'Set "godot" in local/config.json to an absolute Godot console executable path')
-  return {godot:env.GODOT || godot || undefined, gutScript:project.gutScript, gutDirs:project.gutDirs, visual:project.visual}
+  return {godot:env.GODOT || godot || undefined, gutScript:project.gutScript, gutDirs:project.gutDirs, visual:project.visual,
+    ...(local ? {userData:join(local, 'godot-user', project.name)} : {})}
 }

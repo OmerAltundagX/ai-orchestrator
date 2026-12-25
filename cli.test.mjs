@@ -7,14 +7,17 @@ import { PassThrough } from 'node:stream'
 import { main } from './cli.mjs'
 import { verifyImport, gutOutputErrors, embeddedFiles } from './goal.mjs'
 import { unwrap, runAi, measured } from './usage.mjs'
-import { isQueueReport, languageKeys, progressLine } from './summary.mjs'
+import { cleanText, isQueueReport, languageKeys, progressLine } from './summary.mjs'
 import { plan, classify, modelLevel } from './plan.mjs'
 import { collectContext, contextBlock, contextPathOk, limits, goalTerms } from './context.mjs'
 import { failureReason } from './failure.mjs'
 import { validatePlan, allowedPath } from './goal-plan.mjs'
 import { sanitize } from './sanitize.mjs'
-import { scanGodotOutput, validation, run, worker, weeklyRemaining, readCodexWeekly, claudeWeekly, readClaudeWeekly } from './process.mjs'
+import { scanGodotOutput, stopChildren, validation, watchChildren, run, worker, weeklyRemaining, readCodexWeekly, claudeWeekly, readClaudeWeekly } from './process.mjs'
 import { gitCommand, createWorktree, setAside } from './worktree.mjs'
+import { acquireLock, lockState, recordOwner, releaseLock } from './lock.mjs'
+import { spawn, spawnSync } from 'node:child_process'
+import { pathToFileURL } from 'node:url'
 
 const entry = {subscriptionVerified:true,paidOverageEnabled:false,available:['mock','luna','sol'],
   economic:'mock',standard:'mock',powerful:'mock',remainingPercent:null}
@@ -1121,6 +1124,159 @@ test('a job starts from the last commit while the project holds unfinished work'
   // More unfinished work during planning is no problem either.
   const during = await call([...goalArgs,'--execute'],async (dir,...rest)=>{ writeFileSync(join(cwd,'more.txt'),'x\n'); return watch(dir,...rest) })
   assert.equal(during.result,'success',JSON.stringify(during.stop))
+})
+
+test('a killed run frees its lock and resumes, with the partial edits saved',async t=>{
+  const {call,git,cwd,local,base,events} = managedFixture(t)
+  const saved = await call([...managerGoal,'--prepare'],team({plan:{tasks:[doc,regression]}}))
+  // Another process runs the queue, its worker edits a file and hangs, and the process is killed.
+  const script = join(cwd,'tools','hang.mjs')
+  writeFileSync(script,`import { writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { main } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname,'cli.mjs')).href)}
+setInterval(() => {},1000)
+await main(['resume',${JSON.stringify(saved.id)},'--execute'],${JSON.stringify(cwd)},dir => {
+  writeFileSync(join(dir,'README.md'),'partial\\n')
+  console.log('hanging')
+  return new Promise(() => {})
+},{})`)
+  const child = spawn(process.execPath,[script],{stdio:['ignore','pipe','inherit']})
+  await new Promise(resolve=>child.stdout.once('data',resolve))
+  await assert.rejects(call(['resume',saved.id,'--execute']),new RegExp(`Another run is active \\(process ${child.pid}\\)`))
+  const closed = new Promise(resolve=>child.once('close',resolve))
+  child.kill('SIGKILL')
+  await closed
+  assert.equal(lockState(join(local,'lock')).state,'stale')
+  assert.equal((await call(['diagnose',saved.id])).state,'interrupted')
+  const done = await call(['resume',saved.id,'--execute'],team({plan:null}))
+  assert.equal(done.result,'success',JSON.stringify(done.stop))
+  const path = `blocked/${saved.id}/docs-interrupted-1`
+  assert.deepEqual(events.find(e=>e.phase === 'recovered'),{phase:'recovered',id:saved.id,task:'docs',path})
+  assert.equal(readFileSync(join(local,path,'files/README.md'),'utf8'),'partial\n')
+  assert.deepEqual(done.tasks.map(x=>x.attempts),[2,1])
+  assert.equal(git(['rev-list','--count',`${base}..${done.branch}`]).trim(),'2')
+  assert.equal(existsSync(join(local,'lock')),false)
+})
+
+test('an interrupted attempt with edits outside its scope still waits for a person',async t=>{
+  const {call,local} = managedFixture(t)
+  const saved = await call([...managerGoal,'--execute'],team({plan:{tasks:[{...doc,risk:'high'}]}}))
+  const file = join(local,'queues',saved.id+'.json'), queue = JSON.parse(readFileSync(file,'utf8'))
+  Object.assign(queue,{attempts:1,stop:{kind:'interrupted',task:'docs'},results:{docs:{status:'running',attempts:1,tests:[],runs:[{status:'running'}]}}})
+  writeFileSync(file,JSON.stringify(queue))
+  writeFileSync(join(saved.worktree,'tests/test_time.gd'),'stray\n')
+  await assert.rejects(call(['resume',saved.id,'--execute','--approve-task','docs']),/Unexpected Git change/)
+  assert.equal(readFileSync(join(saved.worktree,'tests/test_time.gd'),'utf8'),'stray\n')
+  assert.equal(existsSync(join(local,'blocked')),false)
+  assert.equal(JSON.parse(readFileSync(file,'utf8')).stop.kind,'interrupted')
+})
+
+test('a lock is taken over only when every process it names is gone',t=>{
+  const dir = mkdtempSync(join(tmpdir(),'lock-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  const lock = join(dir,'lock'), owner = value=>writeFileSync(join(lock,'owner.json'),JSON.stringify(value))
+  assert.equal(lockState(lock).state,'free')
+  acquireLock(lock)
+  assert.deepEqual(lockState(lock),{state:'active',pid:process.pid})
+  assert.throws(()=>acquireLock(lock),/Another run is active/)
+  const gone = spawnSync(process.execPath,['-e','']).pid, date = new Date().toISOString()
+  owner({pid:gone,children:[process.pid],date})
+  assert.deepEqual(lockState(lock),{state:'active',pid:process.pid},'its worker still runs')
+  // The same process number from before a restart belongs to somebody else.
+  owner({pid:process.pid,children:[],date:'2020-01-01T00:00:00.000Z'})
+  assert.equal(lockState(lock).state,'stale')
+  owner({pid:gone,children:[],date})
+  acquireLock(lock)
+  assert.equal(lockState(lock).state,'active')
+  recordOwner(lock,[gone])
+  releaseLock(lock)
+  assert.equal(existsSync(lock),false)
+  mkdirSync(lock)
+  assert.equal(lockState(lock).state,'unknown')
+  assert.throws(()=>acquireLock(lock),/Cannot acquire/)
+  owner({pid:'x'})
+  assert.equal(lockState(lock).state,'unknown')
+})
+
+test('clean removes finished merged work and keeps everything else',async t=>{
+  const {call,git,cwd,local} = managedFixture(t)
+  const make = async (...args)=>call(['manage','Improve the README text',...args],team({plan:{tasks:[doc]}}))
+  const merged = await make('--execute')
+  git(['merge','-q','--ff-only',merged.branch])
+  // The same edit again would change nothing, so the next queues start from another text.
+  writeFileSync(join(cwd,'README.md'),'again\n'); git(['commit','-qam','Again'])
+  const unmerged = await make('--execute')
+  writeFileSync(join(cwd,'open.txt'),'x\n')
+  const prepared = await make('--prepare')
+  assert.ok(prepared.worktree)
+  const edited = await make('--execute')
+  git(['branch','kept-elsewhere',edited.branch])
+  writeFileSync(join(edited.worktree,'new.txt'),'by hand\n')
+  const by = report=>Object.fromEntries(report.items.map(i=>[i.id,[i.result,i.reason]]))
+  const expected = {[unmerged.id]:['kept','not-merged'],[prepared.id]:['kept','unfinished'],[edited.id]:['kept','unsaved-edits']}
+  const preview = await call(['clean'])
+  assert.deepEqual(by(preview),{...expected,[merged.id]:['would-remove',undefined]})
+  assert.ok(existsSync(merged.worktree))
+  const report = await call(['clean','--execute'])
+  assert.deepEqual(by(report),{...expected,[merged.id]:['removed',undefined]})
+  assert.equal(existsSync(merged.worktree),false)
+  assert.equal(git(['branch','--list',merged.branch]),'')
+  assert.ok([unmerged,prepared,edited].every(q=>existsSync(q.worktree)))
+  assert.equal((await call(['diagnose',merged.id])).preserved.branch,false)
+  for (const language of ['en','tr']) assert.ok(cleanText(report,language).includes(merged.id) && !cleanText(report,language).includes('undefined'))
+  // Named queues go too, with their whole change saved first.
+  const text = async q=>{
+    const [item] = (await call(['clean',q.id,'--execute'])).items
+    assert.equal(item.result,'removed',item.reason)
+    assert.equal(existsSync(q.worktree),false)
+    return item.patch ? readFileSync(join(local,'..',item.patch),'utf8') : null
+  }
+  assert.match(await text(unmerged),/-again\r?\n\+corrected/)
+  const both = await text(edited)
+  assert.ok(both.includes('+corrected') && both.includes('+by hand'))
+  assert.equal(await text(prepared),null)
+  await assert.rejects(call(['resume',prepared.id,'--execute'],team({plan:null})),/was removed. Start a new goal/)
+  await assert.rejects(call(['clean',prepared.id]),/No branch or worktree/)
+  await assert.rejects(call(['clean','../x']),/valid queue ID/)
+  await assert.rejects(call(['clean','--prepare']))
+  assert.deepEqual((await call(['clean'])).items,[])
+  assert.equal(readFileSync(join(cwd,'open.txt'),'utf8'),'x\n')
+})
+
+test('clean never touches a job branch checked out in the project',async t=>{
+  const {call,git,cwd} = managedFixture(t)
+  const done = await call([...managerGoal,'--execute'],team({plan:{tasks:[doc]}}))
+  git(['worktree','remove','--force',done.worktree])
+  git(['checkout','-q',done.branch])
+  for (const args of [['clean','--execute'],['clean',done.id,'--execute']])
+    assert.deepEqual((await call(args)).items.map(i=>[i.result,i.reason]),[['kept','checked-out']])
+  assert.equal(git(['branch','--show-current']).trim(),done.branch)
+  assert.ok(existsSync(join(cwd,'README.md')))
+})
+
+test('running processes are reported and can be stopped together',async()=>{
+  const seen = []
+  watchChildren(pids=>seen.push(pids.length))
+  const running = run('.',[process.execPath,['-e','console.log(1); setInterval(()=>{},1000)']],30,undefined,{capture:100})
+  assert.deepEqual(seen,[1])
+  stopChildren()
+  assert.equal(await running,'failed')
+  assert.deepEqual(seen,[1,0])
+  watchChildren(()=>{})
+})
+
+test('tests and imports get their own Godot user folder',async t=>{
+  const key = process.platform === 'win32' ? 'APPDATA' : 'XDG_DATA_HOME'
+  const {call,local} = fixture(t)
+  const envs = []
+  await call(['gut','test_time','--execute'],async (_,command,__,___,detail)=>{ envs.push(command[2]); detail.stdout = passing; return 'success' })
+  await call(['import','--execute'],async (_,command)=>{ envs.push(command[2]); return 'success' })
+  const own = {[key]:join(local,'godot-user','default')}
+  assert.deepEqual(envs,[own,own])
+  // It replaces the person's own folder in the process environment.
+  const detail = {capture:1000}
+  await run('.',[process.execPath,['-p',`process.env.${key}`],own],15,undefined,detail)
+  assert.equal(detail.stdout.trim(),own[key])
 })
 
 test('failed planning removes its worktree, unless the planner changed something in it',async t=>{

@@ -20,6 +20,10 @@ export function godotPath(tools = {}) {
   return godot
 }
 
+// Godot keeps user:// (saves, settings) under this folder. Tests get their own, so they can neither
+// change the player's files nor meet another test run there. macOS has no such setting.
+const userData = tools => tools.userData ? [{[win ? 'APPDATA' : 'XDG_DATA_HOME']:tools.userData}] : []
+
 export function validation(action, arg, tools = {}) {
   const godot = godotPath(tools)
   if (action === 'gut') {
@@ -30,7 +34,7 @@ export function validation(action, arg, tools = {}) {
     // engine, GUT and push_error errors fail the test that raised them; asserted ones are handled.
     return [godot, ['--headless','--path','.','-s',script,'-gdisable_colors','-gexit',
       ...(arg ? ['-gselect='+arg] : []), '-gpost_run_script='+hook,
-      '-gfailure_error_types='+gutFailureTypes, ...(tools.gutDirs ?? []).map(dir => '-gdir='+dir)]]
+      '-gfailure_error_types='+gutFailureTypes, ...(tools.gutDirs ?? []).map(dir => '-gdir='+dir)], ...userData(tools)]
   }
   if (action === 'visual') {
     check(tools.visual, 'No visual check is configured for this project (projects.json "visual")')
@@ -38,7 +42,7 @@ export function validation(action, arg, tools = {}) {
     return [bash, [tools.visual, arg || '120'], { GODOT: godot.replaceAll('\\','/') }]
   }
   check(action === 'import' && arg === undefined)
-  return [godot, ['--headless','--path','.','--import']]
+  return [godot, ['--headless','--path','.','--import'], ...userData(tools)]
 }
 
 // GUT prints a full log, with Godot's errors on stderr. Both streams are read as one log, as a
@@ -172,13 +176,26 @@ export function scanGodotOutput(stream) {
 
 // Forward only environment needed for native login, OS and tool discovery.
 function limitedEnv(extra) {
-  const childEnv = { ...extra }
+  const childEnv = {}
   for (const key of ['PATH','PATHEXT','SystemRoot','COMSPEC','TEMP','TMP','HOME','USERPROFILE',
     'APPDATA','LOCALAPPDATA','ProgramFiles','ProgramFiles(x86)','ProgramData','USERNAME','LANG','XDG_RUNTIME_DIR']) {
     if (env[key]) childEnv[key] = env[key]
   }
-  return childEnv
+  return { ...childEnv, ...extra }
 }
+
+// The CLIs and Godot processes running now. `watchChildren` reports every change, for the lock.
+const children = new Set()
+let onChildren = () => {}
+export const watchChildren = callback => { onChildren = callback }
+function track(child) {
+  if (!child.pid) return
+  const changed = () => onChildren([...children].map(({pid}) => pid))
+  children.add(child)
+  changed()
+  child.once('close', () => { children.delete(child); changed() })
+}
+export function stopChildren() { for (const child of children) stopTree(child) }
 
 // Stops a child with everything it started. False means that could not be confirmed.
 function stopTree(child) {
@@ -208,6 +225,7 @@ export function readCodexWeekly(seconds = 20, command = codexCli(['app-server'])
   return new Promise(resolve => {
     const child = spawn(command[0], command[1], {cwd:import.meta.dirname, env:limitedEnv(), shell:false,
       windowsHide:true, detached:!win, stdio:['pipe','pipe','ignore']})
+    track(child)
     const send = message => child.stdin.write(JSON.stringify(message) + '\n')
     let pending = '', remaining = null
     const timer = setTimeout(() => { stopTree(child); child.stdout.destroy(); resolve(remaining) }, seconds*1000)
@@ -260,6 +278,7 @@ export function run(cwd, [exe,args,extra], seconds, input, detail = {}) {
     const pipeOutput = capture || detail.scanGodotImport || detail.gut
     const child = spawn(exe,args,{ cwd, env:childEnv, shell:false, windowsHide:true,
       detached:!win, stdio:['pipe',pipeOutput ? 'pipe' : input ? 'ignore' : 'inherit',pipeOutput || input ? 'pipe' : 'inherit'] })
+    track(child)
     const scans = detail.scanGodotImport ? {
       stdout:scanGodotOutput(child.stdout), stderr:scanGodotOutput(child.stderr)
     } : null

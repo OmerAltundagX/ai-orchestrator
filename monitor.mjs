@@ -3,6 +3,7 @@ import { toolsFor } from './project.mjs'
 import { join } from 'node:path'
 import { applyLimits, check, plan, recentAttempts, remainingOf, billingEnv, workerConfig, managerModels } from './plan.mjs'
 import { bashPath, godotPath, worker } from './process.mjs'
+import { lockState } from './lock.mjs'
 import { usesLfs } from './worktree.mjs'
 import { measured } from './usage.mjs'
 import { gitCommand, gitStatus, verifyAiSettings } from './worktree.mjs'
@@ -64,7 +65,7 @@ export function health(project, local, env, {gitRun=gitCommand, isFile=path=>sta
     issues.push({name,hint})
     return false
   }
-  probe('lock',()=>!existsSync(join(local,'lock')),'Check for active jobs before inspecting the lock.')
+  probe('lock',()=>['free','stale'].includes(lockState(join(local,'lock')).state),'Check for active jobs before inspecting the lock.')
   let changes
   probe('git',()=>{ changes = gitStatus(gitRun,root); return true },'Check Git and repository access.')
   if (usesLfs(root)) probe('lfs',()=>gitRun(root,['lfs','version']).includes('git-lfs'),'Check Git LFS installation.')
@@ -97,7 +98,7 @@ const hints = {
   approval:'Review the exact task scope and obtain explicit approval.',
   budget:'Review remaining tasks and attempt history. Do not raise limits automatically.',
   scheduling:'Inspect health and quota reports for unavailable tiers or subscription restrictions.',
-  interrupted:'Check for surviving processes and partial changes before any further action.',
+  interrupted:'The run was interrupted, or is still active (see health). Resume the queue to repeat the task; its partial edits are saved first.',
   blocked:'Inspect the preserved worktree and scope. Do not resume this queue.',
   partial:'Review the set-aside changes listed under setAside. The other tasks are committed on the branch. Plan a new goal for the rest.',
   'final-check':'The final check was interrupted. Resume the queue to repeat it.',

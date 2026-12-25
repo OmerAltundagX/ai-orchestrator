@@ -33,13 +33,23 @@ const languages = {
       retry:id => `The worker could not run. When that is fixed: ${resume(id)}`,
       scheduling:id => `No worker is available. Check node cli.mjs quota, then: ${resume(id)}`,
       budget:id => `A budget is used up. See node cli.mjs diagnose ${id}`,
+      interrupted:id => `The run was interrupted, or is still active. To repeat the task: ${resume(id)}`,
       'final-check':id => `The final check was interrupted. Repeat it: ${resume(id)}`,
       other:id => `See node cli.mjs diagnose ${id}`
+    },
+    clean:{
+      result:{'would-remove':'can be removed', removed:'removed', kept:'kept', failed:'not removed'},
+      reason:{unfinished:'not finished', 'unsaved-edits':'has uncommitted edits', 'not-merged':'not merged yet', 'checked-out':'branch is checked out elsewhere',
+        filesystem:'files could not be removed'},
+      none:'Nothing to clean up.', patch:path => typeof path === 'string' ? `change saved in ${path}` : 'its change will be saved first',
+      execute:id => `To remove: node cli.mjs clean ${id ? id + ' ' : ''}--execute`,
+      one:'To remove a kept one as well, after saving its change: node cli.mjs clean ID --execute'
     },
     progress:{
       planning:e => `Planning with ${e.model}`,
       manager:e => `${e.purpose === 'plan' ? 'Planning' : 'Reviewing'} with ${e.model}`,
       'manager-failed':e => `${e.model} could not run (${e.reason})`,
+      recovered:e => `${e.task}: the last run was interrupted, starting this task again${e.path ? `. Partial changes saved in local/${e.path}` : ''}`,
       uncommitted:e => `${plural(e.files, 'uncommitted file')} in the project left alone. This job starts from the last commit`,
       overlap:e => `Also changed in your project, so merging may conflict: ${e.files.join(', ')}`,
       limits:e => `Weekly limit left: ${limitList(e.limits, left => left === null ? 'unknown' : `${left}%`)}`,
@@ -77,13 +87,23 @@ const languages = {
       retry:id => `İşçi çalışamadı. Sorun giderilince: ${resume(id)}`,
       scheduling:id => `Uygun işçi yok. Önce bak: node cli.mjs quota. Sonra: ${resume(id)}`,
       budget:id => `İzin verilen sınır doldu. Ayrıntı: node cli.mjs diagnose ${id}`,
+      interrupted:id => `İş yarıda kesildi ya da hâlâ çalışıyor. Kaldığı görevden devam etmek için: ${resume(id)}`,
       'final-check':id => `Son kontrol yarıda kaldı. Tekrarla: ${resume(id)}`,
       other:id => `Ayrıntı: node cli.mjs diagnose ${id}`
+    },
+    clean:{
+      result:{'would-remove':'silinebilir', removed:'silindi', kept:'duruyor', failed:'silinemedi'},
+      reason:{unfinished:'bitmemiş', 'unsaved-edits':"commit'lenmemiş değişiklik var", 'not-merged':'henüz birleştirilmemiş',
+        'checked-out':'dal başka bir yerde açık', filesystem:'dosyalar silinemedi'},
+      none:'Temizlenecek bir şey yok.', patch:path => typeof path === 'string' ? `değişiklik burada saklandı: ${path}` : 'önce değişikliği saklanacak',
+      execute:id => `Silmek için: node cli.mjs clean ${id ? id + ' ' : ''}--execute`,
+      one:'Duranlardan birini de, değişikliğini saklayıp silmek için: node cli.mjs clean KİMLİK --execute'
     },
     progress:{
       planning:e => `Planlanıyor (${e.model})`,
       manager:e => `${e.purpose === 'plan' ? 'Planlanıyor' : 'İnceleniyor'} (${e.model})`,
       'manager-failed':e => `${e.model} çalışamadı (${e.reason})`,
+      recovered:e => `${e.task}: önceki çalışma yarıda kesilmiş, görev baştan başlıyor${e.path ? `. Yarım değişiklikler burada saklandı: local/${e.path}` : ''}`,
       uncommitted:e => `Projede commit'lenmemiş ${e.files} dosya var, onlara dokunulmuyor. İş son commit'ten başlıyor`,
       overlap:e => `Bu dosyalar senin klasöründe de değişmiş, birleştirirken çakışabilir: ${e.files.join(', ')}`,
       limits:e => `Kalan haftalık limit: ${limitList(e.limits, left => left === null ? 'okunamadı' : `%${left}`)}`,
@@ -108,6 +128,7 @@ const turkishMessages = [
   ['Godot import emitted errors', 'Godot içe aktarırken hata verdi'],
   ['Automatic review blocked scoped edits', 'Otomatik kontrol değişikliği durdurdu'],
   ['Worker produced no scoped edits', 'İşçi hiçbir dosyayı değiştirmedi'],
+  ['The run was interrupted', 'Çalışma yarıda kesildi'],
   ['Worker did not complete', 'İşçi görevi tamamlayamadı'],
   ['Worker reported incomplete work', 'İşçi görevin tamamlanmadığını bildirdi'],
   ['Worker returned no verifiable completion status', 'İşçinin yanıtı okunamadı'],
@@ -183,6 +204,19 @@ export function summarize(report, rows = [], language = 'en') {
   return lines.join('\n')
 }
 
+export function cleanText(report, language = 'en') {
+  const t = texts(language)
+  if (!report.items.length) return t.clean.none
+  const lines = report.items.map(item => {
+    const facts = [item.reason && (t.clean.reason[item.reason] ?? item.reason), item.patch && t.clean.patch(item.patch)].filter(Boolean)
+    return `  ${t.clean.result[item.result].padEnd(15)} ${item.id}  ${item.project}${facts.length ? `  (${facts.join('; ')})` : ''}`
+  })
+  const removable = report.items.filter(item => item.result === 'would-remove')
+  if (removable.length) lines.push('', t.clean.execute(removable[0].patch ? removable[0].id : null))
+  if (report.items.some(item => item.result === 'kept' && item.reason !== 'checked-out')) lines.push('', t.clean.one)
+  return lines.join('\n')
+}
+
 export function summaryFor(report, local) {
   let rows = []
   try { rows = readFileSync(join(local, 'history.jsonl'), 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)) }
@@ -197,4 +231,5 @@ export function progressLine(event, language = 'en') {
   return t.progress[event.phase]?.(shown) ?? null
 }
 export const languageKeys = Object.fromEntries(Object.entries(languages).map(([name, t]) =>
-  [name, ['kind', 'label', 'steps', 'progress'].flatMap(group => Object.keys(t[group])).concat(Object.keys(t)).sort()]))
+  [name, ['kind', 'label', 'steps', 'progress', 'clean'].flatMap(group => Object.keys(t[group]))
+    .concat(Object.keys(t.clean.result), Object.keys(t.clean.reason)).concat(Object.keys(t)).sort()]))
