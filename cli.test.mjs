@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -17,6 +17,7 @@ import { stopCause } from './monitor.mjs'
 import { addLesson, lessonsFor } from './lessons.mjs'
 import { listNotice, listText } from './summary.mjs'
 import { noticeCommand } from './notify.mjs'
+import { playHelp, playThrough, readPlay } from './play.mjs'
 import { readManagerPlan, readReview } from './manager.mjs'
 import { scanGodotOutput, stopChildren, validation, watchChildren, run, worker, weeklyRemaining, readCodexWeekly, claudeWeekly, readClaudeWeekly } from './process.mjs'
 import { gitCommand, createWorktree, setAside } from './worktree.mjs'
@@ -1474,6 +1475,68 @@ test('a notice never puts its text into a command',()=>{
     const [command,args] = noticeCommand(platform,{SystemRoot:'C:/Windows'})
     assert.ok(command && args.join(' ').includes('NOTICE_TITLE') && args.join(' ').includes('NOTICE_TEXT'))
   }
+})
+
+const walk = {scene:'res://scenes/yard.tscn',args:['--hour=12'],steps:[{note:'group:player',property:'position:x'},{press:['move_right'],seconds:1},
+  {check:'group:player',property:'position:x',test:'increased'},{shot:true}]}
+
+test('the manager has the game played and reads what happened',async t=>{
+  const f = managedFixture(t), task = {...regression,dependsOn:[]}, prompts = [], runs = []
+  writeFileSync(join(f.cwd,'project.godot'),'[application]\nrun/main_scene="res://main.tscn"\n[autoload]\nClock="*res://clock.gd"\n[input]\nmove_right={\n"deadzone": 0.2\n}\n')
+  f.git(['commit','-qam','Add input'])
+  const project = normalizeProject('default',{root:f.cwd,play:true})
+  const fake = team({plan:{tasks:[task],plays:{'regression':walk,other:walk}}})
+  const execute = async (dir,command,seconds,prompt,detail)=>{
+    if (isManager(prompt)) prompts.push({prompt,args:command[1]})
+    if (!command[2]?.ORCHESTRATOR_PLAY) return fake(dir,command,seconds,prompt,detail)
+    const plan = JSON.parse(readFileSync(command[2].ORCHESTRATOR_PLAY,'utf8'))
+    runs.push({command,plan})
+    writeFileSync(plan.steps[3].path,'picture')
+    writeFileSync(plan.result,JSON.stringify({finished:true,error:'',results:[{value:1},{},{ok:true,value:9,was:1},{}]}))
+    Object.assign(detail,{exitCode:0,stdout:'SCRIPT ERROR: Invalid call\n   at: _ready (res://x.gd:3)\n'})
+    return 'success'
+  }
+  const done = await goalCommand({action:'manage',arg:managerGoal[1],values:{execute:true},project,local:f.local,execute,env:{},gitRun:f.gitRun})
+  assert.equal(done.result,'success',JSON.stringify(done.stop))
+  assert.match(prompts[0].prompt,/"mainScene":"res:\/\/main.tscn","actions":\["move_right"\],"autoloads":\["\/root\/Clock"\]/)
+  const [{command,plan}] = runs
+  assert.ok(!command[1].includes('--headless') && command[1].at(-1) === '--hour=12' && /-play$/.test(Object.values(command[2]).at(-1)))
+  assert.deepEqual([plan.scene,plan.steps[1],plan.steps[2].test],[walk.scene,{do:'press',actions:['move_right'],seconds:1},'increased'])
+  const review = prompts.at(-1)
+  assert.ok(review.prompt.includes('"test":"increased","ok":true,"found":9,"was":1') && review.prompt.includes('SCRIPT ERROR: Invalid call'))
+  assert.match(review.args[review.args.indexOf('-i')+1],/regression-1-play-4\.png$/)
+  assert.deepEqual([done.tasks[0].play.files,done.tasks[0].managerPlay],[['regression-1-play-4.png'],walk])
+})
+
+test('a play that breaks off is reported and rejects nothing',async t=>{
+  const {local,cwd} = fixture(t)
+  const go = execute=>playThrough({play:walk,cwd,dir:join(local,'plays','x'),shotDir:join(local,'shots','x'),name:'a-1',execute,tools:{godot:mockGodot,userData:join(local,'user')}})
+  mkdirSync(join(local,'user-play','app','shader_cache'),{recursive:true})
+  writeFileSync(join(local,'user-play','app','save.json'),'old')
+  const crashed = await go(async (_,command)=>{
+    assert.deepEqual(readdirSync(join(local,'user-play','app')),['shader_cache'])
+    const plan = JSON.parse(readFileSync(command[2].ORCHESTRATOR_PLAY,'utf8'))
+    writeFileSync(plan.result,JSON.stringify({finished:false,error:'',results:[{value:1}]}))
+    return 'timeout'
+  })
+  assert.deepEqual([crashed.error,crashed.steps.length,crashed.files],['The game ended with timeout after 1 of 4 steps',1,[]])
+  assert.match((await go(async ()=>'failed')).error,/ended with failed after 0 of 4/)   // no result left from before
+})
+
+test('play steps are data with limits',t=>{
+  assert.deepEqual(readPlay(walk),walk)
+  assert.deepEqual(readPlay(readPlay(walk)),walk)
+  const steps = (...list)=>readPlay({steps:[{shot:true},...list]})
+  for (const step of [{check:'Shop',test:'exists'},{check:'/root/Main/HUD',property:'text',test:'==',value:'3 g'},{click:[1,2]},{wait:5}]) assert.ok(steps(step),JSON.stringify(step))
+  for (const step of [{press:['a'],seconds:9},{press:'a',seconds:1},{press:['a;b'],seconds:1},{click:[1.5,2]},{shot:'x.png'},{call:'queue_free'},{wait:1,set:2},
+    {check:'../x',test:'exists'},{check:'a',property:'x()',test:'==',value:1},{check:'a',property:'x',test:'==',value:{}},{check:'a',property:'x',test:'increased',value:1}])
+    assert.equal(steps(step),null,JSON.stringify(step))
+  assert.equal(readPlay({steps:[{wait:1}]}),null)
+  assert.equal(readPlay({steps:Array(4).fill({shot:true})}),null)
+  assert.equal(steps(...Array(7).fill({wait:5})),null)
+  assert.equal(readPlay({...walk,scene:'res://../x.tscn'}),null)
+  assert.equal(readPlay({...walk,args:['; rm']}),null)
+  assert.equal(playHelp('.',{play:false}),null)
 })
 
 test('missing or unreadable checks never cost a plan or a review',()=>{

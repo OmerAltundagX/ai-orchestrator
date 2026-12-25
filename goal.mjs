@@ -14,6 +14,7 @@ import { readWeeklyLimit, validation, worker } from './process.mjs'
 import { toolsFor } from './project.mjs'
 import { shotOptions, takeShots } from './visual.mjs'
 import { addLesson, lessonsFor } from './lessons.mjs'
+import { playHelp, playThrough } from './play.mjs'
 import { reopen, restoreAside } from './retry.mjs'
 import { byproduct, checkpoint, createWorktree, discardWorktree, setAside, gitCommand, gitStatus, inspectEdits, objectId,
   safeFile, translationOutput, verifyAiSettings, verifyRepository, worktreePath } from './worktree.mjs'
@@ -64,6 +65,7 @@ function report(queue, result, dryRun = false, cwd = null) {
       ...(queue.managed ? {managerRoute:queue.managed.routes[task.id] ?? null,
         managerApproval:queue.managed.approvals[task.id] ?? null,
         ...(queue.managed.visuals?.[task.id] ? {managerShots:queue.managed.visuals[task.id]} : {}),
+        ...(queue.managed.plays?.[task.id] ? {managerPlay:queue.managed.plays[task.id]} : {}),
         ...(queue.managed.checks?.[task.id] ? {managerChecks:queue.managed.checks[task.id]} : {})} : {})
     }))
   }
@@ -500,14 +502,16 @@ export async function goalCommand({action, arg, values, project, findProject = (
         progress({phase:'context', files:context.files.map(file => file.path), bytes:context.totalBytes, skipped:context.skipped})
         const reply = await askManager({settings, execute, cwd:source, purpose:'plan', id, progress, spend,
           prompt:managerPlanPrompt(arg, maxTasks, context, {root:source, log:settings.log, config:settings.config,
-            shots:shotOptions(source, project), lessons:lessonsFor(local, project.name)})})
+            shots:shotOptions(source, project), lessons:lessonsFor(local, project.name),
+            play:playHelp(source, project)})})
         let decided
         try { decided = readManagerPlan(reply.reply, maxTasks, arg, project) }
         catch (error) { throw Error(error.message + (reply.reply === undefined ? '. Response: ' + reply.sample : '')) }
         tasks = decided.tasks
         Object.assign(managed, {routes:decided.routes, approvals:decided.approvals,
           ...(Object.keys(decided.visuals).length ? {visuals:decided.visuals} : {}),
-          ...(Object.keys(decided.checks).length ? {checks:decided.checks} : {})})
+          ...(Object.keys(decided.checks).length ? {checks:decided.checks} : {}),
+          ...(Object.keys(decided.plays).length ? {plays:decided.plays} : {})})
       }
       tasks ??= await decompose(source, arg, maxTasks, settings, execute, progress, gitRun, project)
       if (!direct) unchanged()
@@ -629,7 +633,7 @@ export async function goalCommand({action, arg, values, project, findProject = (
       const again = (next, phase, why) => {
         info = next
         Object.assign(result.runs.at(-1), {status:'failed', finished:new Date().toISOString()})
-        for (const key of ['managerReview', 'shots', 'review', 'import', 'worker', 'summary']) delete result[key]
+        for (const key of ['managerReview', 'shots', 'play', 'review', 'import', 'worker', 'summary']) delete result[key]
         result.tests = []
         result.attempts++
         queue.attempts++
@@ -689,15 +693,25 @@ export async function goalCommand({action, arg, values, project, findProject = (
               result.shots = await shoot(`${task.id}-${result.attempts}`)
               save()
             }
+            const steps = queue.managed.plays?.[task.id]
+            if (steps) {
+              progress({phase:'play', task:task.id, count:steps.steps.length})
+              checkDirectory(join(local, 'shots'))
+              checkDirectory(join(local, 'plays'))
+              result.play = await playThrough({play:steps, cwd, dir:join(local, 'plays', id), shotDir, name:`${task.id}-${result.attempts}`,
+                execute, tools:toolsFor(settings.config, project, env, local)})
+              save()
+            }
             const located = taken => taken.map(shot => shot.files ? {...shot, files:shot.files.map(file => join(shotDir, file).replaceAll('\\', '/'))} : shot)
             const shots = located(result.shots ?? [])
             const old = shots.length ? located((result.before?.shots ?? []).filter(shot => shot.files)) : []
-            const pictures = [...old, ...shots].flatMap(shot => shot.files ?? [])
+            const [played] = result.play ? located([result.play]) : []
+            const pictures = [...old, ...shots, ...(played ? [played] : [])].flatMap(shot => shot.files ?? [])
             const checks = queue.managed.checks?.[task.id] ?? []
             const {model, reply, sample} = await askManager({settings, execute, cwd, purpose:'review', id, progress, spend,
               images:pictures.length ? {dir:shotDir, files:pictures} : null,
               prompt:managerReviewPrompt(task, result, reviewEvidence(gitRun, cwd,
-                files.filter(path => !translationOutput(task, path))), correction?.feedback ?? earlier?.feedback, shots, checks, old)})
+                files.filter(path => !translationOutput(task, path))), correction?.feedback ?? earlier?.feedback, shots, checks, old, played)})
             try { result.managerReview = {model, ...readReview(reply, checks)} }
             catch (error) { result.managerResponseSample = sample; save(); throw error }
             save()

@@ -41,6 +41,13 @@ export function validation(action, arg, tools = {}, options = []) {
     check(arg === undefined || (/^[1-9]\d{0,2}$/.test(arg) && Number(arg)<=600))
     return [bash, [tools.visual, arg || '120', ...options], { GODOT: godot.replaceAll('\\','/'), ...userData(tools)[0] }]
   }
+  if (action === 'play') {
+    // A fixed frame rate makes every run take the same steps and lets the game run faster than real time.
+    check(typeof arg === 'string' && isAbsolute(arg))
+    return [godot, [...(options.window ? [] : ['--headless']), '--path','.','--fixed-fps','60','--disable-vsync','--audio-driver','Dummy',
+      '-s',join(import.meta.dirname,'play.gd').replaceAll('\\','/'),'--',...options.args],
+      {ORCHESTRATOR_PLAY:arg.replaceAll('\\','/'), ...userData(tools)[0]}]
+  }
   check(action === 'import' && arg === undefined)
   return [godot, ['--headless','--path','.','--import'], ...userData(tools)]
 }

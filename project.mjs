@@ -12,9 +12,10 @@ import { check } from './plan.mjs'
 //   gutDirs       res:// test folders passed to GUT (default: the project's .gutconfig.json)
 //   visual        project script run by the visual check through Git Bash (default: none)
 //   visualHelp    a file whose leading comments list the script's options, for the manager
+//   play          true: the manager may have the game played for its review (opens a window)
 
 export const projectName = /^[a-z0-9][a-z0-9._-]{0,63}$/
-const keys = ['root', 'editableDirs', 'sensitive', 'gutScript', 'gutDirs', 'visual', 'visualHelp']
+const keys = ['root', 'editableDirs', 'sensitive', 'gutScript', 'gutDirs', 'visual', 'visualHelp', 'play']
 const relative = /^(?![./])(?!.*\.\.)[\w./-]{1,180}$/
 // Never editable, whatever editableDirs says: engine, vendor, generated, build and tool folders.
 export const excludedDirs = ['addons', 'assets', '.godot', '.git', '.github', '.import', '.vscode', '.claude',
@@ -40,8 +41,9 @@ export function normalizeProject(name, raw) {
     raw.visual.endsWith('.sh')), `Invalid visual script for project ${name}`)
   check(raw.visualHelp === undefined || raw.visualHelp === null || (typeof raw.visualHelp === 'string' && relative.test(raw.visualHelp)),
     `Invalid visualHelp for project ${name}`)
+  check(raw.play === undefined || typeof raw.play === 'boolean', `Invalid play setting for project ${name}`)
   return {name, root:resolve(raw.root), editableDirs, sensitive, gutDirs,
-    gutScript:raw.gutScript ?? 'addons/gut/gut_cmdln.gd', visual:raw.visual ?? null, visualHelp:raw.visualHelp ?? null}
+    gutScript:raw.gutScript ?? 'addons/gut/gut_cmdln.gd', visual:raw.visual ?? null, visualHelp:raw.visualHelp ?? null, play:raw.play === true}
 }
 
 export function loadProjects(home) {

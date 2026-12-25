@@ -12,7 +12,7 @@ import { validation } from './process.mjs'
 export const maxShots = 2
 export const maxShotFrames = 240
 export const maxMoments = 3
-const option = /^--[a-z][a-z0-9-]{0,40}(?:=[\w.,:;@+-]{1,100})?$/
+export const option = /^--[a-z][a-z0-9-]{0,40}(?:=[\w.,:;@+-]{1,100})?$/
 const framesDir = 'test_frames'
 
 // The usable shots of a proposal. A bad one is dropped: a missing picture must not cost a plan.

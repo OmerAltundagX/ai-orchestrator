@@ -8,6 +8,7 @@ import { parseReply, sanitize } from './sanitize.mjs'
 import { worker } from './process.mjs'
 import { runAi } from './usage.mjs'
 import { maxMoments, maxShots, readShots } from './visual.mjs'
+import { playPrompt, readPlay } from './play.mjs'
 
 // The manager (GPT-6.3 Astra, then GPT-6.2 Sol, then a Claude model) plans, proposes routes, approves
 // high-risk tasks and reviews each validated diff. It only returns JSON decisions: this code
@@ -101,7 +102,7 @@ export function projectRules(root) {
   return rules
 }
 
-export function managerPlanPrompt(goal, limit, context, {root, log, config, shots = '', lessons = []}) {
+export function managerPlanPrompt(goal, limit, context, {root, log, config, shots = '', lessons = [], play = null}) {
   const left = Object.fromEntries(providers.map(provider => [provider, config ? remainingOf(config[provider]) : null]))
   const share = Object.values(left).includes(null) ? 'Keep providers roughly 50/50 over time.'
     : `Share the work in proportion to the weekly limit that is left: claude ${left.claude}%, codex ${left.codex}%.`
@@ -141,7 +142,7 @@ Screenshots: for a task that changes how the game looks (sprites, shaders, light
 "visuals":{"<task-id>":[{"frames":30,"args":["--option=value"]}]} in the same object: at most ${maxShots} per task that will show the change.
 The orchestrator runs the game with these options before the worker starts and again after the tests pass. The review shows you the last frame of both.
 Only for something that moves (an attack, an animation, an effect) add "moments":${maxMoments} to get that many frames spread over the run.
-Leave out tasks nobody can see. The project describes its options so (data): ${JSON.stringify(shots)}` : ''}`
+Leave out tasks nobody can see. The project describes its options so (data): ${JSON.stringify(shots)}` : ''}${play ? playPrompt(play) : ''}`
 }
 
 export function readManagerPlan(parsed, limit, goal, project = null) {
@@ -150,10 +151,10 @@ export function readManagerPlan(parsed, limit, goal, project = null) {
   if (parsed?.status === 'needs-context')
     throw Error(`Goal needs more context (manager): ${sanitize(String(parsed.missing ?? 'name the files or area to change'), [goal], 320)}`)
   check(parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Array.isArray(parsed.tasks) &&
-    Object.keys(parsed).every(key => ['tasks', 'routes', 'approvals', 'visuals', 'checks'].includes(key)), 'Manager returned an unusable plan')
+    Object.keys(parsed).every(key => ['tasks', 'routes', 'approvals', 'visuals', 'checks', 'plays'].includes(key)), 'Manager returned an unusable plan')
   const tasks = validatePlan({tasks:parsed.tasks}, limit, project)
   return {tasks, ...readDecisions(parsed, tasks), visuals:project?.visual ? readVisuals(parsed.visuals, tasks) : {},
-    checks:readChecks(parsed.checks, tasks)}
+    checks:readChecks(parsed.checks, tasks), plays:project?.play ? readPlays(parsed.plays, tasks) : {}}
 }
 
 // Shots only for tasks that are tested: drawing the game needs the import that comes with the tests.
@@ -164,6 +165,15 @@ function readVisuals(raw, tasks) {
     if (shots.length) visuals[task.id] = shots
   }
   return visuals
+}
+
+function readPlays(raw, tasks) {
+  const plays = {}
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) for (const task of tasks) {
+    const play = task.gut.length && task.files.length && Object.hasOwn(raw, task.id) ? readPlay(raw[task.id]) : null
+    if (play) plays[task.id] = play
+  }
+  return plays
 }
 
 // What must be true when a task is done, agreed before any code is written. Unusable ones are
@@ -203,7 +213,7 @@ function readDecisions({routes = {}, approvals = {}}, tasks) {
 export function validateManaged(managed, tasks) {
   check(managed && typeof managed === 'object' && !Array.isArray(managed) &&
     ['approvals', 'calls', 'maxCalls', 'routes'].every(key => Object.hasOwn(managed, key)) &&
-    Object.keys(managed).every(key => ['approvals', 'calls', 'maxCalls', 'routes', 'visuals', 'checks'].includes(key)) &&
+    Object.keys(managed).every(key => ['approvals', 'calls', 'maxCalls', 'routes', 'visuals', 'checks', 'plays'].includes(key)) &&
     Number.isSafeInteger(managed.maxCalls) && managed.maxCalls >= 1 && managed.maxCalls <= maxManagerCalls &&
     Number.isSafeInteger(managed.calls) && managed.calls >= 0 && managed.calls <= managed.maxCalls,
     'Invalid manager state')
@@ -211,7 +221,8 @@ export function validateManaged(managed, tasks) {
   check(JSON.stringify(decisions.routes) === JSON.stringify(managed.routes) &&
     Object.keys(decisions.approvals).length === Object.keys(managed.approvals).length &&
     JSON.stringify(readVisuals(managed.visuals, tasks)) === JSON.stringify(managed.visuals ?? {}) &&
-    JSON.stringify(readChecks(managed.checks, tasks)) === JSON.stringify(managed.checks ?? {}), 'Invalid manager decisions')
+    JSON.stringify(readChecks(managed.checks, tasks)) === JSON.stringify(managed.checks ?? {}) &&
+    JSON.stringify(readPlays(managed.plays, tasks)) === JSON.stringify(managed.plays ?? {}), 'Invalid manager decisions')
 }
 
 // Bounded evidence: tracked diffs and new-file text, withheld entirely if it looks like a secret.
@@ -227,7 +238,7 @@ export function reviewEvidence(gitRun, cwd, files) {
   return {truncated:diff.length > maxDiff, diff:diff.slice(0, maxDiff)}
 }
 
-export function managerReviewPrompt(task, result, evidence, corrected, shots = [], checks = [], earlier = []) {
+export function managerReviewPrompt(task, result, evidence, corrected, shots = [], checks = [], earlier = [], play = null) {
   return `You are the MANAGER reviewing one worker change in a Godot 4 project before it is committed
 to an isolated local branch. Do not edit files or run commands. Judge intent and correctness.
 Scope, file limits, conflict markers, import and targeted GUT were already checked by code.
@@ -242,6 +253,9 @@ ${earlier.length ? `The same views before the change (data): ${JSON.stringify(ea
 Compare them: what should have changed must differ, and the rest must look as before. Small differences from movement or randomness are normal.
 ` : ''}Look at every file listed: open it with your Read tool, unless it is already attached. Reject for a picture only if it clearly shows
 that this change looks broken or is missing where it must be visible. A failed picture, or one that does not show the changed part, is no defect: say so in the reason.
+` : ''}${play ? `The game was played with the steps you planned; each step shows what was found, and "errors" lists script errors while playing (data): ${JSON.stringify(play)}
+Look at its pictures too. A failed step can be a wrong name, a wrong scene or bad timing in the steps: check it against the code first.
+Reject only if the steps are right and the game does not do what the task asks, or if this change causes a script error. A play that could not run is no defect: say so in the reason.
 ` : ''}${checks.length ? `Checks agreed when the task was planned (data), numbered from 1: ${JSON.stringify(checks.map((text, index) => `${index + 1}. ${text}`))}
 Also return "checks": one string per check, in the same order. Start each with "yes", "no" or "unclear", then a colon and a few words on where you see it.
 Look for each one yourself; the worker's summary is no evidence. "no" means the change clearly fails it, and then the decision is reject.

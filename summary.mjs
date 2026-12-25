@@ -17,7 +17,8 @@ const languages = {
       scheduling:'SCHEDULING', budget:'BUDGET', blocked:'BLOCKED', interrupted:'INTERRUPTED', 'final-check':'FINAL-CHECK'},
     label:{done:'done', aside:'set aside', skipped:'skipped', pending:'pending', blocked:'blocked', failed:'failed', running:'running'},
     title:(done, all, project) => `${done} of ${plural(all, 'task')} done${project ? ` in ${project}` : ''}`,
-    passed:count => `${plural(count, 'test')} passed`, corrected:'corrected once', checks:(met, all) => `${met} of ${all} checks confirmed`, tookOver:from => `took over from ${from}`,
+    passed:count => `${plural(count, 'test')} passed`, corrected:'corrected once', checks:(met, all) => `${met} of ${all} checks confirmed`,
+    played:(right, all) => `played the game, ${right} of ${all} steps as expected`, tookOver:from => `took over from ${from}`,
     needs:id => `needs ${id}`, testsOnly:'tests only', approved:'high risk, approved by the manager', unapproved:'high risk, needs your approval',
     saved:path => `Changes saved in ${path}`, shots:paths => `Screenshots: ${paths}`,
     finalCheck:'Final check passed: earlier tests still pass on the last commit.',
@@ -64,6 +65,7 @@ const languages = {
       rechecking:e => `${e.task}: checking the finished changes again, without a worker`,
       shots:e => `${e.task}: taking ${plural(e.count, 'screenshot')} of the game for the review`,
       'shots-before':e => `${e.task}: taking ${plural(e.count, 'screenshot')} of the game before the change`,
+      play:e => `${e.task}: playing the game for the review (${plural(e.count, 'step')})`,
       'list-goal':e => `\nGoal ${e.number} of ${e.all}: ${e.goal}`,
       'list-failed':e => `Goal ${e.number} could not run: ${e.reason}`,
       lesson:e => `Lesson kept for later jobs: ${e.text}`,
@@ -87,7 +89,8 @@ const languages = {
       'final-check':'SON KONTROL YARIDA KALDI'},
     label:{done:'bitti', aside:'ayrıldı', skipped:'atlandı', pending:'bekliyor', blocked:'takıldı', failed:'olmadı', running:'yarım'},
     title:(done, all, project) => `${done}/${all} görev bitti${project ? ` (proje: ${project})` : ''}`,
-    passed:count => `${count} test geçti`, corrected:'bir kez düzeltildi', checks:(met, all) => `${met}/${all} ölçüt doğrulandı`, tookOver:from => `${from} çalışamayınca devraldı`,
+    passed:count => `${count} test geçti`, corrected:'bir kez düzeltildi', checks:(met, all) => `${met}/${all} ölçüt doğrulandı`,
+    played:(right, all) => `oyun oynandı, ${right}/${all} adım beklendiği gibi`, tookOver:from => `${from} çalışamayınca devraldı`,
     needs:id => `önce şu görev bitmeli: ${id}`, testsOnly:'yalnızca test', approved:'yüksek riskli, yönetici onayladı', unapproved:'yüksek riskli, onayın gerekiyor',
     saved:path => `Değişiklikler burada saklandı: ${path}`, shots:paths => `Ekran görüntüleri: ${paths}`,
     finalCheck:'Son kontrol geçti: önceki testler son halde de geçiyor.',
@@ -134,6 +137,7 @@ const languages = {
       rechecking:e => `${e.task}: hazır değişiklikler yeniden denetleniyor, işçi çalışmıyor`,
       shots:e => `${e.task}: inceleme için oyundan ${e.count} ekran görüntüsü alınıyor`,
       'shots-before':e => `${e.task}: değişiklikten önce oyundan ${e.count} ekran görüntüsü alınıyor`,
+      play:e => `${e.task}: inceleme için oyun oynanıyor (${e.count} adım)`,
       'list-goal':e => `\nHedef ${e.number}/${e.all}: ${e.goal}`,
       'list-failed':e => `Hedef ${e.number} çalıştırılamadı: ${e.reason}`,
       lesson:e => `Sonraki işler için ders yazıldı: ${e.text}`,
@@ -211,6 +215,8 @@ export function summarize(report, rows = [], language = 'en') {
       if (tests) facts.push(t.passed(tests))
       const checks = task.managerReview?.checks
       if (checks) facts.push(t.checks(checks.filter(check => check.met === 'yes').length, checks.length))
+      const looked = (task.play?.steps ?? []).filter(step => step.ok !== undefined)
+      if (looked.length) facts.push(t.played(looked.filter(step => step.ok).length, looked.length))
       if (task.correction) facts.push(t.corrected)
       if (task.failover) facts.push(t.tookOver(task.failover.from))
     } else if (task.aside) label = 'aside'
@@ -222,7 +228,7 @@ export function summarize(report, rows = [], language = 'en') {
     lines.push(`  ${(t.label[label] ?? label).padEnd(9)}  ${task.id}${facts.length ? `  (${facts.join('; ')})` : ''}`)
     const why = task.error ?? (report.stop?.task === task.id ? report.stop.message : undefined)
     if (why && task.status !== 'done') lines.push(`             ${t.message(why)}`)
-    const shots = [...(task.before?.shots ?? []), ...(task.shots ?? [])].flatMap(shot => shot.files ?? shot.file ?? []).map(file => `local/shots/${report.id}/${file}`)
+    const shots = [...(task.before?.shots ?? []), ...(task.shots ?? []), ...(task.play ? [task.play] : [])].flatMap(shot => shot.files ?? shot.file ?? []).map(file => `local/shots/${report.id}/${file}`)
     if (shots.length) lines.push(`             ${t.shots(shots.join(', '))}`)
     if (task.aside) lines.push(`             ${t.saved(`local/${task.aside}`)}`)
   }
