@@ -8,7 +8,7 @@ import { main } from './cli.mjs'
 import { verifyImport, gutOutputErrors, embeddedFiles } from './goal.mjs'
 import { unwrap, runAi, measured } from './usage.mjs'
 import { cleanText, isQueueReport, languageKeys, progressLine } from './summary.mjs'
-import { plan, classify, modelLevel } from './plan.mjs'
+import { plan, classify, modelLevel, requireManual } from './plan.mjs'
 import { collectContext, contextBlock, contextPathOk, limits, goalTerms } from './context.mjs'
 import { failureReason } from './failure.mjs'
 import { validatePlan, allowedPath, plannerPrompt } from './goal-plan.mjs'
@@ -1251,6 +1251,17 @@ test('clean removes finished merged work and keeps everything else',async t=>{
   assert.equal(readFileSync(join(cwd,'open.txt'),'utf8'),'x\n')
 })
 
+test('clean can be repeated after the files could not be removed',async t=>{
+  const {call,gitRun,local} = managedFixture(t)
+  const done = await call([...managerGoal,'--execute'],team({plan:{tasks:[doc]}}))
+  const busy = (dir,args)=>{ if (args[0] === 'worktree' && args[1] === 'remove') throw Error('Git worktree failed.'); return gitRun(dir,args) }
+  assert.equal((await call(['clean',done.id,'--execute'],undefined,{},{gitRun:busy})).items[0].result,'failed')
+  const [item] = (await call(['clean',done.id,'--execute'])).items
+  assert.deepEqual([item.result,item.patch],['removed',`local/removed/${done.id}-2.patch`],item.reason)
+  assert.deepEqual(readdirSync(join(local,'removed')).sort(),[`${done.id}-2.patch`,`${done.id}.patch`])
+  assert.equal(existsSync(done.worktree),false)
+})
+
 test('clean never touches a job branch checked out in the project',async t=>{
   const {call,git,cwd} = managedFixture(t)
   const done = await call([...managerGoal,'--execute'],team({plan:{tasks:[doc]}}))
@@ -1451,6 +1462,29 @@ test('the work list stops when no model can run and continues from its place',as
   const {items,done} = await list('run','--execute')
   assert.deepEqual([done,...items.map(i=>i.state)],[2,'success','success','success'])
   assert.equal(items[0].id,stopped.items[0].id)
+})
+
+test('a goal whose review found no manager is continued by the next list run',async t=>{
+  const {call,local} = managedFixture(t)
+  let down = true
+  const calls = [], normal = team({plan:{tasks:[doc]},calls})
+  const execute = async (dir,command,seconds,prompt,detail)=>{
+    if (down && isManager(prompt) && prompt.includes('reviewing one worker change')) { detail.stderr = 'Error: usage limit reached'; detail.exitCode = 1; return 'failed' }
+    return normal(dir,command,seconds,prompt,detail)
+  }
+  const list = (...args)=>call(['list',...args],execute,{},{notify:()=>{}})
+  await list('add',goalText(1),'--execute'); await list('add',goalText(2),'--execute')
+  const stopped = await list('run','--execute')
+  assert.match(stopped.stopped,/^Manager call failed/)
+  assert.deepEqual(stopped.items.map(i=>i.state),['no-model','waiting'])
+  assert.match(listText(stopped),/1\. NO MODEL: [^]*Run the waiting goals/)
+  assert.equal(calls.filter(c=>c.purpose === 'plan').length,1)
+  down = false
+  const {items} = await list('run','--execute')
+  assert.deepEqual(items.map(i=>i.state),['success','success'])
+  assert.equal(items[0].id,stopped.items[0].id)
+  assert.deepEqual(calls.map(c=>c.purpose),['plan','worker','review','plan','worker','review'])   // no work was repeated
+  assert.ok(existsSync(join(local,'list.json')))
 })
 
 test('the work list saves nothing without --execute and refuses what a goal may not do',async t=>{
@@ -1676,6 +1710,105 @@ test('the final check repeats earlier tests on the last commit',async t=>{
   const again = []
   assert.equal((await bad.call(['resume',broken.id,'--execute'],crew({tasks,log:again}))).result,'success')
   assert.deepEqual(again,['test_one'])
+})
+
+test('many failing tests with a cut summary still get a correction, a cut passing one does not',async t=>{
+  for (const [first,attempts,result] of [[failing,2,'success'],[passing,1,'blocked']]) {
+    const {call} = managedFixture(t), base = correcting({tasks:timed,texts:['# one\n','# two\n']})
+    let runs = 0
+    const done = await call([...managerGoal,'--execute'],async (dir,command,seconds,prompt,detail)=>{
+      const outcome = await base(dir,command,seconds,prompt,detail)
+      if (prompt || command[1].includes('--import') || runs++) return outcome
+      Object.assign(detail,{stdout:first,truncated:true,exitCode:first === failing ? 1 : 0})
+      return first === failing ? 'failed' : 'success'
+    })
+    assert.deepEqual([done.result,done.attempts],[result,attempts],JSON.stringify(done.stop))
+  }
+})
+
+test('spaces at line ends and blank last lines do not stop a commit',async t=>{
+  const {call,git,cwd} = managedFixture(t), text = 'two  \n\t\nthree\n\n'
+  const done = await call([...managerGoal,'--execute'],correcting({texts:[text]}))
+  assert.equal(done.result,'success',JSON.stringify(done.stop))
+  assert.equal(git(['show',`${done.branch}:README.md`]),text)
+  const marked = await call([...managerGoal,'--execute'],correcting({texts:['<<<<<<< ours\n']}))
+  assert.deepEqual([marked.result,marked.tasks[0].review.passed],['blocked',false])
+  assert.equal(readFileSync(join(cwd,'README.md'),'utf8'),'original\n')
+})
+
+// Runs one job and keeps its queue record as it is on disk when Git is asked to commit.
+async function atCommit(t,gitAt) {
+  const f = managedFixture(t), file = id=>join(f.local,'queues',id+'.json')
+  let record
+  const gitRun = (dir,args)=>{
+    if (args[0] === 'commit') record = readFileSync(file(readdirSync(join(f.local,'queues'))[0].slice(0,-5)),'utf8')
+    return gitAt(f.gitRun,dir,args)
+  }
+  const first = await f.call([...managerGoal,'--execute'],correcting({}),{},{gitRun})
+  const calls = []
+  return {...f,first,calls,cut:()=>writeFileSync(file(first.id),record),
+    again:()=>f.call(['resume',first.id,'--execute'],correcting({calls,texts:['later\n']}))}
+}
+
+test('a run that ended right after its commit keeps the commit',async t=>{
+  const {first,cut,again,calls,events,git,base,call} = await atCommit(t,(run,dir,args)=>run(dir,args))
+  assert.equal(first.result,'success',JSON.stringify(first.stop))
+  cut()
+  assert.equal((await call(['diagnose',first.id])).state,'interrupted')
+  const done = await again()
+  assert.deepEqual([done.result,done.head,done.attempts,calls],['success',first.head,1,[]],JSON.stringify(done.stop))
+  assert.deepEqual([done.tasks[0].status,done.tasks[0].files],['done',['README.md']])
+  assert.equal(events.filter(e=>e.phase === 'commit-kept').length,1)
+  assert.equal(git(['rev-list','--count',`${base}..${done.branch}`]).trim(),'1')
+  assert.deepEqual((await call(['history'])).skipped,[])
+})
+
+test('a commit made by somebody else, or before the review, is not taken for the task',async t=>{
+  for (const change of ['message','review']) {
+    const {first,cut,again,git,local} = await atCommit(t,(run,dir,args)=>run(dir,args))
+    cut()
+    if (change === 'message') git(['commit','-q','--amend','-m','By hand'],first.worktree)
+    else {
+      const file = join(local,'queues',first.id+'.json'), queue = JSON.parse(readFileSync(file,'utf8'))
+      delete queue.results.docs.managerReview
+      writeFileSync(file,JSON.stringify(queue))
+    }
+    await assert.rejects(again(),/Unexpected Git HEAD/)
+  }
+})
+
+test('a commit that failed or was cut off leaves nothing staged for the resume',async t=>{
+  const broken = (run,dir,args)=>{ if (args[0] === 'commit') throw Error('Git commit failed.'); return run(dir,args) }
+  const cutOff = (run,dir,args)=>{ if (args[0] === 'reset') throw Error('gone'); return broken(run,dir,args) }
+  const staged = (f,q)=>f.git(['diff','--cached','--name-only'],q.worktree).trim()
+  const failed = await atCommit(t,broken)
+  assert.deepEqual([failed.first.result,staged(failed,failed.first)],['blocked',''])
+  const checked = await failed.again()
+  assert.deepEqual([checked.result,failed.calls.map(c=>c.purpose)],['success',['review']],JSON.stringify(checked.stop))
+  // Still staged: once as a blocked job, once as a run that was killed there.
+  for (const killed of [false,true]) {
+    const f = await atCommit(t,cutOff)
+    assert.equal(staged(f,f.first),'README.md')
+    if (killed) f.cut()
+    const done = await f.again()
+    assert.deepEqual([done.result,f.calls[0].purpose],['success',killed ? 'worker' : 'review'],JSON.stringify(done.stop))
+    assert.equal(existsSync(join(f.local,`blocked/${done.id}/docs-interrupted-1/files/README.md`)),killed)
+  }
+})
+
+test('words that games use are no reason to refuse a goal, real operations are',()=>{
+  for (const text of ['Reset the combo timer when the player lands','Call the handler on key release','Release the jump key early for a short hop',
+    'Push the enemy back on a heavy hit','Merge stacks of the same item in the inventory','Delete the save slot when confirmed',
+    'Delete the enemy when the scene changes','Reset the camera to the origin','Reset the main menu focus','Wipe the screen with a fade',
+    'Delete the save file after a confirmation']) assert.doesNotThrow(()=>requireManual(text),text)
+  for (const text of ['Push this branch','Fix the typo and push','Push the changes','Push it to origin','Merge the branch into main','Merge into main',
+    'Reset the repository to the last commit','git reset --hard','Hard reset everything','Release a new version','Make a GitHub release','Release it on Steam',
+    'Publish a build','Delete the old unused script','Delete all files','Delete scripts/old.gd','Delete everything','Purge the docs folder','Wipe the project',
+    'Remove files that are unused','Install a plugin','Rebase this','Deploy the demo','Upload the build']) assert.throws(()=>requireManual(text),/Handle manually/,text)
+  assert.throws(()=>requireManual('Fix it, then push the changes'),/\("push the changes"\)/)
+  assert.equal(classify('Fix a typo in the reset comment'),'high')
+  const [task] = validatePlan({tasks:[{...regression,dependsOn:[],instruction:'Reset the timer between two test cases'}]},1)
+  assert.equal(task.risk,'high')
 })
 
 test('a second failure, an unchanged correction and short budgets still block',async t=>{
@@ -2257,6 +2390,14 @@ test('GUT output is read from both streams like a 2>&1 wrapper',async t=>{
   big.end('= Run Summary\n'+'x'.repeat(60)+'\n')
   await ended
   assert.equal(small.truncated,true)
+  // The totals of a long summary come last and are kept.
+  const long = new PassThrough(), cut = {}
+  const over = filterGut([long],cut,200)
+  long.end('= Run Summary\n'+'[Failed]: wrong value\n'.repeat(300)+'Tests 40\nPassing Tests 3\nFailing Tests 37\n')
+  await over
+  assert.equal(cut.truncated,true)
+  assert.match(cut.stdout,/^= Run Summary\n[^]*Tests 40\nPassing Tests 3\nFailing Tests 37\n$/)
+  assert.ok(cut.stdout.length < 1200)
 })
 
 test('cold import tolerance is generic and still demands a clean second import',async()=>{

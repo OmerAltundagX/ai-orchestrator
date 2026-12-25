@@ -17,7 +17,7 @@ import { addLesson, lessonsFor } from './lessons.mjs'
 import { playHelp, playThrough } from './play.mjs'
 import { reopen, restoreAside } from './retry.mjs'
 import { byproduct, checkpoint, createWorktree, discardWorktree, setAside, gitCommand, gitStatus, inspectEdits, objectId,
-  safeFile, translationOutput, verifyAiSettings, verifyRepository, worktreePath } from './worktree.mjs'
+  safeFile, translationOutput, unrecordedCheckpoint, unstage, verifyAiSettings, verifyRepository, worktreePath } from './worktree.mjs'
 
 const queueId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
 const same = (left, right) => JSON.stringify(left) === JSON.stringify(right)
@@ -293,7 +293,8 @@ async function runGut(cwd, selector, execute, tools, log) {
   const success = runResult === 'success' && detail.exitCode === 0 && !detail.truncated &&
     out.includes('= Run Summary') && Number.isSafeInteger(count) && count > 0 && passing === count &&
     !/^\s*Failing Tests\s+0*[1-9]\d*\s*$/im.test(summary) && !errors.failed
-  return {success, repairable:['success', 'failed'].includes(runResult) && !detail.truncated, out, stderr:detail.stderr ?? '',
+  // A summary cut for its length still tells that tests failed.
+  return {success, repairable:['success', 'failed'].includes(runResult) && (!detail.truncated || passing < count), out, stderr:detail.stderr ?? '',
     record:{selector, result:success ? 'success' : runResult === 'success' ? 'unverified' : runResult,
       exitCode:detail.exitCode ?? null, count, passing, ...(errors.exitLeaks ? {exitLeaks:errors.exitLeaks} : {})}}
 }
@@ -360,7 +361,8 @@ async function validateTask(cwd, task, queue, result, execute, gitRun, save, too
 
 // Makes an interrupted queue resumable. The caller holds the lock, so the process that ran it is gone.
 // The unfinished attempt stays counted and its edits are saved before the worktree returns to the last
-// commit. Anything outside the task's scope still stops here for a person.
+// commit. A task whose accepted change was already committed counts as done. Anything outside the
+// task's scope still stops here for a person.
 function recoverInterrupted({queue, gitRun, root, cwd, local, save, progress}) {
   const task = queue.tasks.find(task => task.id === queue.stop.task)
   const result = queue.results[task?.id]
@@ -369,7 +371,20 @@ function recoverInterrupted({queue, gitRun, root, cwd, local, save, progress}) {
     delete queue.stop
     return save()
   }
+  const accepted = result.tests?.length === task.gut.length && result.tests.every(test => test.result === 'success') &&
+    typeof result.summary === 'string' && (!queue.managed || result.managerReview?.decision === 'accept')
+  const made = accepted && task.files.length ? unrecordedCheckpoint(gitRun, cwd, task, queue.head) : null
+  if (made) {
+    verifyRepository(gitRun, cwd, queue.branch, made.head, root)
+    queue.head = made.head
+    Object.assign(result, {...made, status:'done'})
+    Object.assign(result.runs?.at(-1) ?? {}, {status:'done', finished:new Date().toISOString()})
+    delete queue.stop
+    save()
+    return progress({phase:'commit-kept', id:queue.id, task:task.id, head:made.head})
+  }
   verifyRepository(gitRun, cwd, queue.branch, queue.head, root)
+  unstage(gitRun, cwd, task)
   const path = inspectEdits(gitRun, cwd, task, true).length ? `${asidePath(queue.id, task.id)}-interrupted-${result.attempts}` : null
   if (path) {
     checkDirectory(join(local, 'blocked'))
@@ -756,7 +771,10 @@ export async function goalCommand({action, arg, values, project, findProject = (
           again(next, 'correction', {source:error.source, reason})
         }
       }
-      if (files.length) queue.head = checkpoint(gitRun, cwd, task, files, queue.head)
+      if (files.length) {
+        save()   // the evidence a resume needs if this run ends right after the commit
+        queue.head = checkpoint(gitRun, cwd, task, files, queue.head)
+      }
       result.head = queue.head
       result.files = files
       result.status = 'done'

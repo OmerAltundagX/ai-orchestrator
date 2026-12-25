@@ -51,7 +51,7 @@ const languages = {
     },
     lessons:{none:project => `No lessons yet for ${project}.`, some:(project, used) => `Lessons for ${project}. The first ${used} are given to planners and workers.`,
       forget:'To forget one: node cli.mjs lessons NUMBER --execute', forgotten:text => `Forgotten: ${text}`, would:text => `Would forget: ${text}\nTo do it, add --execute.`},
-    list:{empty:'The list is empty. Add a goal: node cli.mjs list add "<goal>" --execute', state:{waiting:'WAITING', failed:'NOT PLANNED', unknown:'UNKNOWN'},
+    list:{empty:'The list is empty. Add a goal: node cli.mjs list add "<goal>" --execute', state:{waiting:'WAITING', failed:'NOT PLANNED', unknown:'UNKNOWN', 'no-model':'NO MODEL'},
       added:goal => `Added: ${goal}`, removed:goal => `Removed from the list: ${goal}`, preview:'Nothing was saved. To do it, add --execute.',
       stopped:why => `The list stopped and keeps its place: ${why}`, run:'Run the waiting goals one after another: node cli.mjs list run --execute',
       look:id => `node cli.mjs summary ${id}`, notice:(done, attention) => [`${plural(done, 'goal')} finished`, attention ? `${attention} need${attention === 1 ? 's' : ''} your attention` : 'Review the branches when you are ready'],
@@ -61,6 +61,7 @@ const languages = {
       manager:e => `${e.purpose === 'plan' ? 'Planning' : 'Reviewing'} with ${e.model}`,
       'manager-failed':e => `${e.model} could not run (${e.reason})`,
       recovered:e => `${e.task}: the last run was interrupted, starting this task again${e.path ? `. Partial changes saved in local/${e.path}` : ''}`,
+      'commit-kept':e => `${e.task}: the last run was interrupted right after its commit. The commit is kept, nothing is repeated`,
       reopened:e => `Continuing a stopped job${e.reason ? `. It stopped because: ${e.reason}` : ''}`,
       rechecking:e => `${e.task}: checking the finished changes again, without a worker`,
       shots:e => `${e.task}: taking ${plural(e.count, 'screenshot')} of the game for the review`,
@@ -123,7 +124,7 @@ const languages = {
     },
     lessons:{none:project => `${project} için henüz ders yok.`, some:(project, used) => `${project} projesinin dersleri. İlk ${used} tanesi planlayana ve işçilere verilir.`,
       forget:'Birini silmek için: node cli.mjs lessons NUMARA --execute', forgotten:text => `Silindi: ${text}`, would:text => `Silinecek ders: ${text}\nSilmek için --execute ekle.`},
-    list:{empty:'Liste boş. Hedef eklemek için: node cli.mjs list add "<hedef>" --execute', state:{waiting:'SIRADA', failed:'PLANLANAMADI', unknown:'BİLİNMİYOR'},
+    list:{empty:'Liste boş. Hedef eklemek için: node cli.mjs list add "<hedef>" --execute', state:{waiting:'SIRADA', failed:'PLANLANAMADI', unknown:'BİLİNMİYOR', 'no-model':'YÖNETİCİ ÇALIŞAMADI'},
       added:goal => `Eklendi: ${goal}`, removed:goal => `Listeden çıkarıldı: ${goal}`, preview:'Henüz kaydedilmedi. Kaydetmek için --execute ekle.',
       stopped:why => `Liste durdu, kaldığı yer saklandı: ${why}`, run:'Sıradaki hedefleri art arda çalıştırmak için: node cli.mjs list run --execute',
       look:id => `node cli.mjs summary ${id}`, notice:(done, attention) => [`${done} hedef bitti`, attention ? `${attention} hedef sana bakmayı bekliyor` : 'Hazır olduğunda dalları inceleyebilirsin'],
@@ -133,6 +134,7 @@ const languages = {
       manager:e => `${e.purpose === 'plan' ? 'Planlanıyor' : 'İnceleniyor'} (${e.model})`,
       'manager-failed':e => `${e.model} çalışamadı (${e.reason})`,
       recovered:e => `${e.task}: önceki çalışma yarıda kesilmiş, görev baştan başlıyor${e.path ? `. Yarım değişiklikler burada saklandı: local/${e.path}` : ''}`,
+      'commit-kept':e => `${e.task}: önceki çalışma tam commit'ten sonra kesilmiş. Commit geçerli, görev tekrarlanmıyor`,
       reopened:e => `Duran işe devam ediliyor${e.reason ? `. Durma nedeni: ${e.reason}` : ''}`,
       rechecking:e => `${e.task}: hazır değişiklikler yeniden denetleniyor, işçi çalışmıyor`,
       shots:e => `${e.task}: inceleme için oyundan ${e.count} ekran görüntüsü alınıyor`,
@@ -285,7 +287,7 @@ export function listText(report, language = 'en') {
   }
   lines.push('')
   if (report.stopped) lines.push(t.list.stopped(t.message(report.stopped)))
-  if (report.items.some(item => ['waiting', 'pending', 'interrupted', 'retry', 'scheduling', 'final-check'].includes(item.state))) lines.push(t.list.run)
+  if (report.items.some(item => ['waiting', 'pending', 'interrupted', 'retry', 'scheduling', 'final-check', 'no-model'].includes(item.state))) lines.push(t.list.run)
   return lines.join('\n').trimEnd()
 }
 

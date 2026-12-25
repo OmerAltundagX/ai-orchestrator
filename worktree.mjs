@@ -160,17 +160,44 @@ export function setAside(gitRun, cwd, task, dir) {
   check(!inspectEdits(gitRun, cwd, {...task, files:[]}, true).length, 'Worktree must be clean')
 }
 
+const names = output => output.split('\0').filter(Boolean).sort()
+const owned = (task, path) => task.files.includes(path) || byproduct(task, path)
+const commitMessage = task => `Complete goal task ${task.id}`
+
+// A commit that failed or was broken off leaves the task's files staged, which nothing else here
+// expects. Takes them out of the index; the files stay as they are. Anything else staged is left alone.
+export function unstage(gitRun, cwd, task) {
+  const staged = names(gitRun(cwd, ['diff', '--cached', '--name-only', '--no-renames', '-z']))
+  if (!staged.length || !staged.every(path => owned(task, path))) return
+  const paths = ['--', ...staged.map(file => `:(literal)${file}`)]
+  if (!gitRun(cwd, ['diff', '--name-only', ...paths]).trim()) gitRun(cwd, ['reset', '-q', ...paths])
+}
+
+// The commit of a run that ended before it could write the commit down: {head, files}, or null.
+export function unrecordedCheckpoint(gitRun, cwd, task, parent) {
+  const head = gitRun(cwd, ['rev-parse', 'HEAD']).trim()
+  if (head === parent || gitRun(cwd, ['rev-parse', 'HEAD^']).trim() !== parent ||
+    gitRun(cwd, ['log', '-1', '--format=%B']).trim() !== commitMessage(task) || gitStatus(gitRun, cwd).length) return null
+  const files = names(gitRun(cwd, ['diff', '--name-only', '--no-renames', '-z', parent, head]))
+  return files.length && files.every(path => owned(task, path)) ? {head, files} : null
+}
+
+// Conflict markers were looked for in the review. Spaces at the end of a line are no reason to stop.
 export function checkpoint(gitRun, cwd, task, files, parent) {
   const paths = ['--', ...files.map(file => `:(literal)${file}`)]
-  gitRun(cwd, ['add', ...paths])
-  const staged = gitRun(cwd, ['diff', '--cached', '--name-only', '-z']).split('\0').filter(Boolean).sort()
-  check(JSON.stringify(staged) === JSON.stringify(files), 'Unexpected staged paths')
-  gitRun(cwd, ['diff', '--cached', '--check'])
-  gitRun(cwd, ['commit', '--only', '-m', `Complete goal task ${task.id}`, ...paths])
+  try {
+    gitRun(cwd, ['add', ...paths])
+    const staged = names(gitRun(cwd, ['diff', '--cached', '--name-only', '-z']))
+    check(JSON.stringify(staged) === JSON.stringify(files), 'Unexpected staged paths')
+    gitRun(cwd, ['commit', '--only', '-m', commitMessage(task), ...paths])
+  } catch (error) {
+    try { unstage(gitRun, cwd, task) } catch {}
+    throw error
+  }
   const head = gitRun(cwd, ['rev-parse', 'HEAD']).trim()
   check(objectId.test(head) && gitRun(cwd, ['rev-parse', 'HEAD^']).trim() === parent &&
     !gitStatus(gitRun, cwd).length, 'Unexpected checkpoint state')
-  const committed = gitRun(cwd, ['diff', '--name-only', '-z', parent, head]).split('\0').filter(Boolean).sort()
+  const committed = names(gitRun(cwd, ['diff', '--name-only', '-z', parent, head]))
   check(JSON.stringify(committed) === JSON.stringify(files), 'Unexpected checkpoint paths')
   return head
 }

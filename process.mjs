@@ -54,11 +54,12 @@ export function validation(action, arg, tools = {}, options = []) {
 
 // GUT prints a full log, with Godot's errors on stderr. Both streams are read as one log, as a
 // test wrapper redirecting 2>&1 would, keeping what decides the outcome: numbered script-load
-// error lines and everything from the run summary on. `detail.log` saves the raw combined log.
+// error lines and everything from the run summary on. Of a very long summary, as many failing tests
+// give, it keeps the start and the totals at the end. `detail.log` saves the raw combined log.
 const gutLoadError = /SCRIPT ERROR|Parse Error|Failed to load|Could not (?:load|find)|\[GUT ERROR\]|Invalid call|Invalid access/
 export function filterGut(streams, detail, limit = 8000) {
   const errors = []
-  const summary = []
+  const summary = [], tail = []
   let number = 0, inSummary = false, size = 0
   const log = detail.log ? (mkdirSync(dirname(detail.log), {recursive:true}), createWriteStream(detail.log)) : null
   let logged = 0
@@ -68,8 +69,12 @@ export function filterGut(streams, detail, limit = 8000) {
     if (line.includes('= Run Summary')) inSummary = true
     if (inSummary && !/^\s*$|^=+$/.test(line)) {
       size += line.length + 1
-      if (size > limit) detail.truncated = true
-      else summary.push(line)
+      if (size <= limit) summary.push(line)
+      else {
+        detail.truncated = true
+        tail.push(line.slice(0, 300))
+        if (tail.length > 20) tail.shift()
+      }
     }
   }
   let open = streams.length
@@ -88,7 +93,7 @@ export function filterGut(streams, detail, limit = 8000) {
     stream.once('end', () => {
       if (pending) take(pending)
       if (--open) return
-      detail.stdout = [...errors, ...summary].join('\n') + '\n'
+      detail.stdout = [...errors, ...summary, ...tail].join('\n') + '\n'
       if (log) log.end(finished)
       else finished()
     })

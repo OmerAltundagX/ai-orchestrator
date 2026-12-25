@@ -49,15 +49,17 @@ function savePatch(gitRun, local, project, item, found) {
   check(objectId.test(base), 'Invalid queue base')
   const dir = join(local, 'removed')
   mkdirSync(dir, {recursive:true})
-  const patch = join(dir, `${item.id}.patch`)
-  check(!existsSync(patch), 'A saved patch for this queue already exists')
+  // An earlier attempt may have saved it and then failed to remove the files. That copy stays too.
+  let name = `${item.id}.patch`
+  for (let n = 2; existsSync(join(dir, name)); n++) name = `${item.id}-${n}.patch`
+  const patch = join(dir, name)
   const args = ['diff', '--binary', '--no-ext-diff', '--no-textconv', `--output=${patch}`]
   if (found.present) {
     gitRun(item.path, ['add', '-A'])
     gitRun(item.path, [...args, '--cached', base])
   } else gitRun(project.root, [...args, base, item.head])
   check(existsSync(patch), 'Could not save the change')
-  return statSync(patch).size ? `removed/${item.id}.patch` : null
+  return statSync(patch).size ? `removed/${name}` : null
 }
 
 export function clean({projects, local, gitRun, id, execute}) {

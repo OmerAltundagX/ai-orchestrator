@@ -25,8 +25,26 @@ const blocked = /\b(push|reset|force[- ]push|install|uninstall|rearchitect|redes
 const complexWords = /\b(refactor|migration|migrate|architecture|cross-file|system|save|network|security|rewrite)\b/i
 const scope = /\b(rename|all|every|each|across|everywhere|repo|project|scripts?|code|data|assets?|scenes?|autoload|config|settings|credentials?|tokens?|passwords?|secrets?|billing|and then|also)\b|\.(gd|tscn|tres|json|csv|godot|sh|mjs|js)\b|[\\/]|\n/i
 
+// What stays with a person: publishing, dependencies, Git integration and deleting project files. Words
+// games use too (reset a timer, release a key, push an enemy, merge stacks, delete a save slot) count
+// only together with what makes them such an operation. Code enforces the rest: workers have no shell,
+// cannot write to Git and a deleted file stops the task. `classify` still treats every one as high risk.
+const filler = "(?:\\W+(?!(?:when|if|on|after|before|from|in|once|while|as|and|or|that|then)\\b)[\\w'-]+){0,4}?\\W+"
+const manual = [
+  /\b(?:force[- ]push|install|uninstall|rearchitect|redesign architecture|deploy|publish|rebase|upload|download|(?:rename|remove|move) files?|remove assets?)\b/i,
+  /\b(?:push|merge|reset)\b[^.;]*\b(?:git|github|branch(?:es)?|commits?|repo(?:sitory)?|upstream|pull requests?|work(?:ing )?tree)\b/i,
+  /\bgit(?:hub)?\b[^.;]*\b(?:push|merge|reset|release|delete)\b/i,
+  /\b(?:push|merge)\b[^.;]*\b(?:to|into|onto|with|from) (?:the )?(?:main|master|origin|remote)\b/i,
+  /\b(?:push|merge) (?:(?:all|the|these|this|my|your|our) )*(?:changes?|code|work|project|game)\b/i,
+  /\b(?:and|then) (?:push|merge)(?: (?:it|this|them|everything|all))?\s*(?:$|[.,;!])/i,
+  /\b(?:hard reset|reset (?:--)?hard|reset (?:(?:the|this|my|whole|entire) )*(?:project|codebase))\b/i,
+  /\brelease (?:(?:an?|the|this|new|public|next) )*(?:game|build|version|update|project|demo|app)\b/i,
+  /\b(?:new|public|next|alpha|beta|steam) release\b|\brelease (?:it |this )?(?:on|to) (?:steam|itch|the public|players)\b/i,
+  new RegExp(`\\b(?:delete|wipe|purge)\\b${filler}(?:(?<!\\bsave )(?:files?|folders?|director(?:y|ies))|scripts?|scenes?|assets?|repo(?:sitory)?|branch(?:es)?|commits?|project|codebase|code|everything|tests?|docs?|documentation|database|disk|drive|[\\w./-]+\\.(?:gd|tscn|tres|json|csv|md|txt|png|godot|sh))\\b`, 'i')
+]
 export function requireManual(task) {
-  check(!blocked.test(task), 'Potentially destructive or external operation. Handle manually.')
+  const found = manual.map(rule => rule.exec(task)?.[0]).find(Boolean)
+  check(!found, `Potentially destructive or external operation ("${found?.trim().slice(0, 60)}"). Handle manually.`)
 }
 
 export function complexity(task) {

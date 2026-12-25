@@ -1,7 +1,7 @@
 import { copyFileSync, existsSync, mkdirSync, readdirSync, renameSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { check } from './plan.mjs'
-import { byproduct, inspectEdits, setAside, translationOutput, verifyRepository } from './worktree.mjs'
+import { byproduct, inspectEdits, setAside, translationOutput, unstage, verifyRepository } from './worktree.mjs'
 
 // Reopens a stopped queue when a person resumes it. Finished edits are checked again before any model
 // runs, because the cause may have been the tools (a false alarm, a full disk, a flaky test) or may
@@ -36,6 +36,7 @@ export function reopen({queue, gitRun, root, cwd, local, save, progress, asidePa
       result.retry = true   // later tasks may be done already
       if (ready && kept) result.recheck = {from}
     } else {
+      if (queue.worktree) unstage(gitRun, cwd, task)
       const edits = queue.worktree ? inspectEdits(gitRun, cwd, task, true) : []
       delete result.recheck
       if (edits.length && ready) result.recheck = {}

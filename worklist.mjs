@@ -6,11 +6,13 @@ import { reportState } from './summary.mjs'
 
 // Goals that run one after another without a person: local/list.json. Every goal is its own managed
 // queue on its own branch from the project's last commit. A goal that needs a person is left for
-// later and the next one starts. When no model can work, the list stops and keeps its place.
+// later and the next one starts. When no model can work, the list stops and keeps its place, also
+// when that happened in the middle of a goal.
 export const maxItems = 20
-const unfinished = ['pending', 'interrupted', 'retry', 'scheduling', 'final-check']   // continued by the next run
-const noWorker = ['retry', 'scheduling']
+const unfinished = ['pending', 'interrupted', 'retry', 'scheduling', 'final-check', 'no-model']   // continued by the next run
+const noWorker = ['retry', 'scheduling', 'no-model']
 const noModel = /^(?:Manager call failed|No eligible (?:manager )?model)/
+const goalState = report => report.stop?.kind === 'blocked' && noModel.test(report.stop.message ?? '') ? 'no-model' : reportState(report)
 const file = local => join(local, 'list.json')
 
 function read(local) {
@@ -36,7 +38,7 @@ export async function listCommand({local, args, project, execute, goalRun, progr
   // The queue file is the truth about a started goal, also when a person resumed it meanwhile.
   const stateOf = async item => {
     if (!item.id) return item.error ? 'failed' : 'waiting'
-    try { return reportState(await goalRun('resume', item.id, item.project, {})) } catch { return 'unknown' }
+    try { return goalState(await goalRun('resume', item.id, item.project, {})) } catch { return 'unknown' }
   }
   const report = async extra => ({action:'list', dryRun:!execute, ...extra, items:await Promise.all(items.map(async (item, index) =>
     ({number:index + 1, ...item, state:await stateOf(item)})))})
@@ -63,14 +65,15 @@ export async function listCommand({local, args, project, execute, goalRun, progr
     const state = await stateOf(item)
     if (state !== 'waiting' && !unfinished.includes(state)) continue
     progress({phase:'list-goal', number:index + 1, all:items.length, goal:item.goal})
-    let result
+    let result, tried
     try {
       const follow = event => {
         // From here on the goal has a queue, so an interrupted list continues it instead of planning again.
         if (event.phase === 'planned') { item.id = event.id; write(local, items) }
         progress(event)
       }
-      result = reportState(await goalRun(item.id ? 'resume' : 'manage', item.id ?? item.goal, item.project, {execute:true}, follow))
+      tried = await goalRun(item.id ? 'resume' : 'manage', item.id ?? item.goal, item.project, {execute:true}, follow)
+      result = goalState(tried)
     } catch (error) {
       const message = error.constructor === Error && !error.code ? sanitize(error.message, [], 400) : 'Invalid configuration or filesystem access'
       if (noModel.test(message)) { stopped = message; break }
@@ -79,7 +82,7 @@ export async function listCommand({local, args, project, execute, goalRun, progr
       progress({phase:'list-failed', number:index + 1, reason:message})
     }
     started[result === 'success' ? 'done' : 'attention']++
-    if (noWorker.includes(result)) { stopped = 'No worker could run'; break }
+    if (noWorker.includes(result)) { stopped = result === 'no-model' ? tried.stop.message : 'No worker could run'; break }
   }
   const final = await report({...started, ...(stopped ? {stopped} : {}), result:stopped ? 'stopped' : started.attention ? 'attention' : 'success'})
   if (started.done || started.attention || stopped) await notice(final)
