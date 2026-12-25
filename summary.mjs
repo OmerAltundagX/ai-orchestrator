@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { diagnose } from './monitor.mjs'
 
 // Short text for people, in English or Turkish ("language" in local/config.json). Scripts and
 // agents keep getting the full JSON report. Text written by the models is shown as it came.
@@ -23,16 +24,18 @@ const languages = {
     tokens:(input, cached, output, calls) => `Tokens: ${input} in (${cached} cached), ${output} out, ${plural(calls, 'AI call')}`,
     budget:(used, max) => `Budget: ${used} of ${max} attempts`, managerBudget:(used, max) => `, ${used} of ${max} manager calls`,
     branch:'Branch', changes:'Changes', next:'Next',
+    cause:{tools:'A tool failed; the change itself may be fine.', work:'The change itself did not pass.'},
     message:text => text,
     steps:{
       success:() => 'Review the branch, then merge it yourself.',
-      partial:() => 'Review the branch and the set-aside changes. Plan a new goal for what is missing.',
+      partial:id => `Review the branch and the set-aside changes. To try the set-aside tasks again: ${resume(id)}`,
+      blocked:id => `See why: node cli.mjs diagnose ${id}. To check the changes again and correct them once: ${resume(id)}`,
       prepared:id => `Review the tasks above, then run: ${resume(id)}`,
       pending:id => `Run it: ${resume(id)}`,
       approval:(id, stop) => `Review task ${stop.task}. To approve it: ${resume(id)} --approve-task ${stop.task}`,
       retry:id => `The worker could not run. When that is fixed: ${resume(id)}`,
       scheduling:id => `No worker is available. Check node cli.mjs quota, then: ${resume(id)}`,
-      budget:id => `A budget is used up. See node cli.mjs diagnose ${id}`,
+      budget:(id, stop) => `A budget is used up. To go on, raise it: ${resume(id)} ${/^Manager/.test(stop?.message ?? '') ? '--max-manager-calls' : '--max-attempts'} NUMBER`,
       interrupted:id => `The run was interrupted, or is still active. To repeat the task: ${resume(id)}`,
       'final-check':id => `The final check was interrupted. Repeat it: ${resume(id)}`,
       other:id => `See node cli.mjs diagnose ${id}`
@@ -50,6 +53,8 @@ const languages = {
       manager:e => `${e.purpose === 'plan' ? 'Planning' : 'Reviewing'} with ${e.model}`,
       'manager-failed':e => `${e.model} could not run (${e.reason})`,
       recovered:e => `${e.task}: the last run was interrupted, starting this task again${e.path ? `. Partial changes saved in local/${e.path}` : ''}`,
+      reopened:e => `Continuing a stopped job${e.reason ? `. It stopped because: ${e.reason}` : ''}`,
+      rechecking:e => `${e.task}: checking the finished changes again, without a worker`,
       shots:e => `${e.task}: taking ${plural(e.count, 'screenshot')} of the game for the review`,
       uncommitted:e => `${plural(e.files, 'uncommitted file')} in the project left alone. This job starts from the last commit`,
       overlap:e => `Also changed in your project, so merging may conflict: ${e.files.join(', ')}`,
@@ -78,16 +83,18 @@ const languages = {
     tokens:(input, cached, output, calls) => `Token: ${input} giriş (${cached} önbellekten), ${output} çıkış, ${calls} AI çağrısı`,
     budget:(used, max) => `Kullanım: ${used}/${max} deneme`, managerBudget:(used, max) => `, ${used}/${max} yönetici çağrısı`,
     branch:'Dal', changes:'Değişiklikleri gör', next:'Sırada',
+    cause:{tools:'Bir araç çalışmadı, değişikliğin kendisi doğru olabilir.', work:'Değişikliğin kendisi kontrolden geçmedi.'},
     message:text => turkishMessages.reduce((out, [from, to]) => out.replace(from, () => to), text),
     steps:{
       success:() => 'Dalı incele, sonra kendin birleştir.',
-      partial:() => 'Dalı ve ayrılan değişiklikleri incele. Eksik kalan için yeni bir hedef ver.',
+      partial:id => `Dalı ve ayrılan değişiklikleri incele. Ayrılan görevleri yeniden denemek için: ${resume(id)}`,
+      blocked:id => `Nedenine bak: node cli.mjs diagnose ${id}. Değişiklikleri yeniden denetlemek ve bir kez düzeltmek için: ${resume(id)}`,
       prepared:id => `Yukarıdaki görevleri incele, sonra çalıştır: ${resume(id)}`,
       pending:id => `Çalıştır: ${resume(id)}`,
       approval:(id, stop) => `Şu görevi incele: ${stop.task}. Onaylamak için: ${resume(id)} --approve-task ${stop.task}`,
       retry:id => `İşçi çalışamadı. Sorun giderilince: ${resume(id)}`,
       scheduling:id => `Uygun işçi yok. Önce bak: node cli.mjs quota. Sonra: ${resume(id)}`,
-      budget:id => `İzin verilen sınır doldu. Ayrıntı: node cli.mjs diagnose ${id}`,
+      budget:(id, stop) => `İzin verilen sınır doldu. Devam etmek için sınırı artır: ${resume(id)} ${/^Manager/.test(stop?.message ?? '') ? '--max-manager-calls' : '--max-attempts'} SAYI`,
       interrupted:id => `İş yarıda kesildi ya da hâlâ çalışıyor. Kaldığı görevden devam etmek için: ${resume(id)}`,
       'final-check':id => `Son kontrol yarıda kaldı. Tekrarla: ${resume(id)}`,
       other:id => `Ayrıntı: node cli.mjs diagnose ${id}`
@@ -105,6 +112,8 @@ const languages = {
       manager:e => `${e.purpose === 'plan' ? 'Planlanıyor' : 'İnceleniyor'} (${e.model})`,
       'manager-failed':e => `${e.model} çalışamadı (${e.reason})`,
       recovered:e => `${e.task}: önceki çalışma yarıda kesilmiş, görev baştan başlıyor${e.path ? `. Yarım değişiklikler burada saklandı: local/${e.path}` : ''}`,
+      reopened:e => `Duran işe devam ediliyor${e.reason ? `. Durma nedeni: ${e.reason}` : ''}`,
+      rechecking:e => `${e.task}: hazır değişiklikler yeniden denetleniyor, işçi çalışmıyor`,
       shots:e => `${e.task}: inceleme için oyundan ${e.count} ekran görüntüsü alınıyor`,
       uncommitted:e => `Projede commit'lenmemiş ${e.files} dosya var, onlara dokunulmuyor. İş son commit'ten başlıyor`,
       overlap:e => `Bu dosyalar senin klasöründe de değişmiş, birleştirirken çakışabilir: ${e.files.join(', ')}`,
@@ -194,6 +203,8 @@ export function summarize(report, rows = [], language = 'en') {
   }
   lines.push('')
   if (report.stop?.message && !report.stop.task) lines.push(t.message(report.stop.message))
+  const cause = ['blocked', 'partial'].includes(kind) ? t.cause[diagnose(report).cause] : undefined
+  if (cause) lines.push(cause)
   if (report.finalCheck?.result === 'success') lines.push(t.finalCheck)
   const used = rows.filter(row => row.action === 'usage' && row.id === report.id)
   if (used.length) {
@@ -235,5 +246,5 @@ export function progressLine(event, language = 'en') {
   return t.progress[event.phase]?.(shown) ?? null
 }
 export const languageKeys = Object.fromEntries(Object.entries(languages).map(([name, t]) =>
-  [name, ['kind', 'label', 'steps', 'progress', 'clean'].flatMap(group => Object.keys(t[group]))
+  [name, ['kind', 'label', 'steps', 'cause', 'progress', 'clean'].flatMap(group => Object.keys(t[group]))
     .concat(Object.keys(t.clean.result), Object.keys(t.clean.reason)).concat(Object.keys(t)).sort()]))

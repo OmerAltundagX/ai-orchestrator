@@ -13,6 +13,7 @@ import { runAi } from './usage.mjs'
 import { readWeeklyLimit, validation, worker } from './process.mjs'
 import { toolsFor } from './project.mjs'
 import { shotOptions, takeShots } from './visual.mjs'
+import { reopen, restoreAside } from './retry.mjs'
 import { byproduct, checkpoint, createWorktree, discardWorktree, setAside, gitCommand, gitStatus, inspectEdits, objectId,
   safeFile, translationOutput, verifyAiSettings, verifyRepository, worktreePath } from './worktree.mjs'
 
@@ -82,8 +83,10 @@ function validateQueue(queue, id, project) {
   check(same(tasks, queue.tasks), 'Stored plan changed or is not in dependency order')
   if (queue.managed !== undefined) validateManaged(queue.managed, tasks)
   let attempts = 0
-  let head = queue.base
   let incomplete = false
+  // A set-aside task that is tried again may finish after tasks that follow it in the plan.
+  const retried = Object.values(queue.results).some(result => result?.retry === true)
+  const heads = []
   const stuck = stuckTasks(queue)
   for (const task of tasks) {
     const result = Object.hasOwn(queue.results, task.id) ? queue.results[task.id] : null
@@ -93,7 +96,7 @@ function validateQueue(queue, id, project) {
     }
     check(!stuck.has(task.id) || (result.status === 'blocked' && result.aside === asidePath(id, task.id) && queue.managed &&
       task.dependsOn.every(dep => !stuck.has(dep))), 'Invalid set-aside task')
-    check(!incomplete && ['running', 'failed', 'blocked', 'done'].includes(result.status) &&
+    check((!incomplete || retried) && ['running', 'failed', 'blocked', 'done'].includes(result.status) &&
       Number.isSafeInteger(result.attempts) && result.attempts >= 1, 'Invalid task progress')
     attempts += result.attempts
     if (result.status === 'done') {
@@ -103,11 +106,12 @@ function validateQueue(queue, id, project) {
         test.result === 'success' && test.exitCode === 0 && Number.isSafeInteger(test.count) &&
         test.count > 0 && test.passing === test.count) &&
         result.tests.length === task.gut.length, 'Invalid completed task validation')
-      head = result.head
+      heads.push(result.head)
     } else if (!result.aside) incomplete = true
   }
   check(Object.keys(queue.results).every(id => tasks.some(task => task.id === id)) &&
-    attempts === queue.attempts && head === queue.head && (attempts === 0 || queue.worktree),
+    attempts === queue.attempts && (attempts === 0 || queue.worktree) &&
+    (retried && heads.length ? heads.includes(queue.head) : (heads.at(-1) ?? queue.base) === queue.head),
     'Invalid queue checkpoint or budget')
 }
 
@@ -379,8 +383,10 @@ export async function goalCommand({action, arg, values, project, findProject = (
   const direct = action === 'submit'
   const managing = action === 'manage'
   const creating = action === 'goal' || direct || managing
-  check(creating || (!values.prepare && values['max-tasks'] === undefined && values['max-attempts'] === undefined))
-  check(managing || values['max-manager-calls'] === undefined, 'Manager budgets apply only to manage')
+  check(creating || (!values.prepare && values['max-tasks'] === undefined))
+  // An executing resume may raise a used-up budget.
+  check(creating || values.execute || (values['max-attempts'] === undefined && values['max-manager-calls'] === undefined))
+  check(managing || !creating || values['max-manager-calls'] === undefined, 'Manager budgets apply only to manage')
   check(!values['approve-task'] || (!creating && values.execute && taskId.test(values['approve-task'])))
   check(!values.prepare || (creating && !values.execute), 'Use either --prepare or --execute')
   const id = creating ? randomUUID() : arg
@@ -410,8 +416,18 @@ export async function goalCommand({action, arg, values, project, findProject = (
     check(!queue.worktree || existsSync(cwd) || queue.tasks.every(task => queue.results[task.id]?.status === 'done'),
       'The worktree of this queue was removed. Start a new goal.')
     if (queue.stop?.kind === 'interrupted') recoverInterrupted({queue, gitRun, root, cwd, local, save, progress})
-    check(!queue.stop || queue.stop.kind !== 'blocked',
-      'Queue is blocked. Review local state and worktree manually.')
+    if (values['max-attempts'] !== undefined) queue.maxAttempts = Math.max(queue.maxAttempts, budget(values['max-attempts'], 0, 32))
+    if (values['max-manager-calls'] !== undefined) {
+      check(queue.managed, 'Manager budgets apply only to manage')
+      queue.managed.maxCalls = Math.max(queue.managed.maxCalls, managerBudget(values['max-manager-calls'], 0))
+    }
+    if (['blocked', 'partial'].includes(queue.stop?.kind)) {
+      try { reopen({queue, gitRun, root, cwd, local, save, progress, asidePath}) }
+      catch (error) {
+        throw Error('Queue is blocked. Review local state and worktree manually.' +
+          (error.constructor === Error && !error.code ? ' ' + cleanSummary(error.message, [root, cwd]) : ''))
+      }
+    }
     check(!Object.values(queue.results).some(result => ['running','blocked'].includes(result.status) && !result.aside),
       'Queue has an interrupted or blocked attempt. Review worktree manually.')
   }
@@ -538,9 +554,12 @@ export async function goalCommand({action, arg, values, project, findProject = (
       fresh = false
       try { info = routeTask(task, {...settings, down:[...down]}, queue.managed?.routes[task.id]) }
       catch (error) {
-        queue.stop = {kind:'scheduling', task:task.id,
-          message:error.constructor === Error && !error.code ? cleanSummary(error.message) : 'Check scheduling configuration'}
-        break
+        // Checking finished edits again needs no worker; only a correction would.
+        if (!previous?.recheck) {
+          queue.stop = {kind:'scheduling', task:task.id,
+            message:error.constructor === Error && !error.code ? cleanSummary(error.message) : 'Check scheduling configuration'}
+          break
+        }
       }
     }
     try {
@@ -557,21 +576,28 @@ export async function goalCommand({action, arg, values, project, findProject = (
       }
       verifyRepository(gitRun, cwd, queue.branch, queue.head, root)
       verifyAiSettings(cwd)
-      check(!inspectEdits(gitRun, cwd, {...task, files:[]}, queue.generated).length, 'Worktree must be clean')
+      const {recheck} = previous ?? {}
+      if (!recheck || recheck.from) check(!inspectEdits(gitRun, cwd, {...task, files:[]}, queue.generated).length, 'Worktree must be clean')
+      if (recheck?.from) restoreAside({gitRun, cwd, task, dir:join(local, ...recheck.from.split('/')),
+        since:previous.asideHead ?? queue.base, head:queue.head})
+      // Finished edits of an earlier attempt: validated and reviewed again before any worker runs.
+      let ready = recheck ? inspectEdits(gitRun, cwd, task, true).length > 0 : false
+      check(ready || info || !task.files.length, 'No eligible worker')
+      let earlier = ready ? previous.rejected : undefined
       for (const path of task.files) safeFile(cwd, path, true)
       safeFile(cwd, 'project.godot')
       for (const path of ['AGENTS.md','CLAUDE.md']) safeFile(cwd, path, true)
       queue.attempts++
-      result = {status:'running', attempts:(previous?.attempts ?? 0) + 1, tests:[]}
+      result = {status:'running', attempts:(previous?.attempts ?? 0) + 1, tests:[], ...(previous?.retry ? {retry:true} : {})}
       result.runs = [...(previous?.runs ?? []), {started:new Date().toISOString(),
-        provider:info?.provider ?? 'validation', model:info?.model, tier:info?.tier, status:'running',
-        ...(info?.route ? {route:info.route} : {})}]
+        provider:(!ready && info?.provider) || 'validation', ...(ready ? {} : {model:info?.model, tier:info?.tier}), status:'running',
+        ...(!ready && info?.route ? {route:info.route} : {})}]
       if (task.risk === 'high' && managerApproved && values['approve-task'] !== task.id)
         result.approvedBy = 'manager'
       queue.results[task.id] = result
       queue.stop = {kind:'interrupted', task:task.id}
       save()
-      progress({phase:'running', id, task:task.id, attempt:queue.attempts, ...info, risk:task.risk})
+      progress({phase:ready ? 'rechecking' : 'running', id, task:task.id, attempt:queue.attempts, ...(ready ? {} : info), risk:task.risk})
       let files
       let correction
       const again = (next, phase, why) => {
@@ -589,7 +615,14 @@ export async function goalCommand({action, arg, values, project, findProject = (
       // One attempt and, in a managed queue, at most one correction and one change of provider.
       for (;;) {
         try {
-          if (task.files.length) {
+          if (ready) {
+            ready = false
+            result.summary = previous.summary ?? 'Edits of an earlier attempt'
+            // Unchanged since the manager rejected them: no need to ask again before correcting.
+            const edited = inspectEdits(gitRun, cwd, task, true)
+            if (earlier && same(earlier.files, edited) && same(earlier.hashes, fingerprint(cwd, edited)))
+              throw fixable('manager', 'Manager rejected the change: ' + earlier.feedback, earlier.feedback)
+          } else if (task.files.length) {
             const detail = {capture:4000}
             charge(settings, 'task', info, id)
             workerWasRun = true
@@ -639,7 +672,7 @@ export async function goalCommand({action, arg, values, project, findProject = (
             const {model, reply, sample} = await askManager({settings, execute, cwd, purpose:'review', id, progress, spend,
               images:pictures.length ? {dir:shotDir, files:pictures} : null,
               prompt:managerReviewPrompt(task, result, reviewEvidence(gitRun, cwd,
-                files.filter(path => !translationOutput(task, path))), correction?.feedback, shots)})
+                files.filter(path => !translationOutput(task, path))), correction?.feedback ?? earlier?.feedback, shots)})
             try { result.managerReview = {model, ...readReview(reply)} }
             catch (error) { result.managerResponseSample = sample; save(); throw error }
             save()
@@ -667,7 +700,7 @@ export async function goalCommand({action, arg, values, project, findProject = (
             }
           }
           // One correction, only with budget for both the worker attempt and its review.
-          if (!error.feedback || correction || !queue.managed || !task.files.length ||
+          if (!error.feedback || correction || !queue.managed || !task.files.length || !info ||
             queue.attempts >= queue.maxAttempts || queue.managed.calls >= queue.managed.maxCalls) throw error
           verifyRepository(gitRun, cwd, queue.branch, queue.head, root)
           const edited = inspectEdits(gitRun, cwd, task, true)
@@ -701,6 +734,10 @@ export async function goalCommand({action, arg, values, project, findProject = (
       if (result) {
         result.status = retryable ? 'failed' : 'blocked'
         Object.assign(result.runs.at(-1),{status:result.status,finished:new Date().toISOString()})
+        if (error.source === 'manager') try {
+          const edited = inspectEdits(gitRun, cwd, task, true)
+          result.rejected = {feedback:error.feedback, files:edited, hashes:fingerprint(cwd, edited)}
+        } catch {}
       }
       queue.stop = {kind:retryable ? 'retry' : 'blocked', task:task.id,
         message:error.constructor === Error && !error.code ? cleanSummary(error.message, [root, cwd]) :
@@ -718,6 +755,7 @@ export async function goalCommand({action, arg, values, project, findProject = (
           setAside(gitRun, cwd, task, join(local, ...asidePath(id, task.id).split('/')))
           verifyRepository(gitRun, cwd, queue.branch, queue.head, root)
           result.aside = asidePath(id, task.id)
+          result.asideHead = queue.head
           result.error = queue.stop.message
           queue.stop = {kind:'partial', task:task.id, message:result.error}
           stuck = stuckTasks(queue)

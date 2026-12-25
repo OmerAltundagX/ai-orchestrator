@@ -13,6 +13,7 @@ import { collectContext, contextBlock, contextPathOk, limits, goalTerms } from '
 import { failureReason } from './failure.mjs'
 import { validatePlan, allowedPath, plannerPrompt } from './goal-plan.mjs'
 import { sanitize } from './sanitize.mjs'
+import { stopCause } from './monitor.mjs'
 import { scanGodotOutput, stopChildren, validation, watchChildren, run, worker, weeklyRemaining, readCodexWeekly, claudeWeekly, readClaudeWeekly } from './process.mjs'
 import { gitCommand, createWorktree, setAside } from './worktree.mjs'
 import { readShots, shotOptions } from './visual.mjs'
@@ -867,6 +868,8 @@ test('a manager rejection blocks the checkpoint and diagnose reports it',async t
   assert.equal(report.stage,'manager')
   assert.equal(report.reason,'review-rejected')
   assert.equal(report.decision,'Changes meaning of the README')
+  assert.equal(report.cause,'work')
+  assert.match((await call(['summary',result.id])).text,/The change itself did not pass/)
 })
 
 // A worker whose README text differs on every attempt, and GUT/import results per call.
@@ -994,7 +997,6 @@ test('a stopped task is set aside while independent tasks go on',async t=>{
   assert.equal(git(['status','--porcelain'],result.worktree).trim(),'')
   const report = await call(['diagnose',result.id])
   assert.deepEqual([report.state,report.task,report.stage,report.setAside],['partial','one','manager',`local/blocked/${result.id}/one`])
-  assert.equal((await call(['resume',result.id,'--execute'])).result,'partial')
   assert.deepEqual((await call(['history'])).skipped,[])
   const file = join(local,'queues',result.id+'.json')
   const queue = JSON.parse(readFileSync(file,'utf8'))
@@ -1447,7 +1449,9 @@ test('the final check repeats earlier tests on the last commit',async t=>{
   assert.match(broken.stop.message,/Final check failed: test_one/)
   assert.ok(broken.tasks.every(x=>x.status==='done'))
   assert.equal((await bad.call(['diagnose',broken.id])).stage,'final-check')
-  await assert.rejects(bad.call(['resume',broken.id,'--execute']),/blocked/)
+  const again = []
+  assert.equal((await bad.call(['resume',broken.id,'--execute'],crew({tasks,log:again}))).result,'success')
+  assert.deepEqual(again,['test_one'])
 })
 
 test('a second failure, an unchanged correction and short budgets still block',async t=>{
@@ -1462,8 +1466,100 @@ test('a second failure, an unchanged correction and short budgets still block',a
     assert.equal(result.attempts,attempts)
     assert.match(result.stop.message,message)
     assert.equal(git(['rev-list','--count',`${base}..${result.branch}`]).trim(),'0')
-    await assert.rejects(call(['resume',result.id,'--execute']),/blocked/)
   }
+})
+
+// Runs one task until it is blocked, then resumes it.
+async function stopped(t,first,second,{args = [],between = ()=>{}} = {}) {
+  const f = managedFixture(t), calls = []
+  const blocked = await f.call([...managerGoal,'--execute'],correcting(first))
+  assert.equal(blocked.result,'blocked')
+  between(blocked)
+  const done = await f.call(['resume',blocked.id,'--execute',...args],correcting({...second,calls}))
+  assert.equal(f.git(['rev-list','--count',`${f.base}..${done.branch}`]).trim(),done.result === 'success' ? '1' : '0')
+  assert.deepEqual((await f.call(['history'])).skipped,[])
+  return {...f,blocked,done,calls:calls.map(c=>c.purpose),prompts:calls.map(c=>c.prompt)}
+}
+const timed = [{...regression,dependsOn:[]}]
+
+test('a stopped job whose edits were fine continues without a worker',async t=>{
+  const {done,calls,events} = await stopped(t,{tasks:timed,gut:[failing,failing],texts:['# one\n','# two\n']},{tasks:timed})
+  assert.equal(done.result,'success',JSON.stringify(done.stop))
+  assert.deepEqual(calls,['review'])
+  assert.deepEqual(done.tasks[0].runs.map(r=>r.provider !== 'validation'),[true,true,false])
+  assert.equal(done.attempts,3)
+  assert.deepEqual(events.filter(e=>['reopened','rechecking'].includes(e.phase)).map(e=>e.phase),['reopened','rechecking'])
+})
+
+test('a stopped job that fails again gets one more correction',async t=>{
+  const {done,calls,prompts} = await stopped(t,{tasks:timed,gut:[failing,failing],texts:['# one\n','# two\n']},
+    {tasks:timed,gut:[failing],texts:['# three\n']})
+  assert.equal(done.result,'success',JSON.stringify(done.stop))
+  assert.deepEqual(calls,['worker','review'])
+  assert.ok(prompts[0].includes('"problems"'))
+})
+
+const twice = ()=>({reviews:[reject,{...reject,reason:'Still wrong here'}]})
+test('a rejected job goes straight to a correction on resume',async t=>{
+  const same = await stopped(t,twice(),{texts:['third\n']})
+  assert.equal(same.done.result,'success',JSON.stringify(same.done.stop))
+  assert.deepEqual(same.calls,['worker','review'])
+  assert.ok(same.prompts[0].includes('"problems":"Still wrong here"'))
+})
+
+test('a rejected job that a person changed is reviewed again',async t=>{
+  const byHand = await stopped(t,twice(),{},{between:q=>writeFileSync(join(q.worktree,'README.md'),'by hand\n')})
+  assert.deepEqual([byHand.done.result,...byHand.calls],['success','review'])
+  assert.ok(byHand.prompts[0].includes('Still wrong here'))
+  assert.equal(byHand.git(['show',`${byHand.done.branch}:README.md`]),'by hand\n')
+})
+
+test('a stop says whether a tool broke or the work was wrong',()=>{
+  const cause = (stage,reason,extra = {})=>stopCause({state:'blocked',stage,reason,...extra})
+  assert.equal(cause('gut','failed',{count:5,passing:4}),'work')
+  assert.equal(cause('gut','unverified',{count:5,passing:5}),'tools')
+  assert.equal(cause('gut','timeout',{count:0,passing:0}),'tools')
+  assert.equal(cause('gut','failed',{count:0,passing:0}),'unclear')
+  assert.deepEqual(['process-failed','error-markers'].map(r=>cause('import',r)),['tools','work'])
+  assert.deepEqual([cause('manager','manager-failed'),cause('scope','unexpected-changes'),cause()],['tools','work','unclear'])
+  assert.equal(stopCause({state:'complete'}),undefined)
+})
+
+test('a used-up budget can be raised on resume',async t=>{
+  const {call} = managedFixture(t)
+  const blocked = await call([...managerGoal,'--execute','--max-attempts','1'],correcting({reviews:[reject]}))
+  assert.equal(blocked.result,'blocked')
+  await assert.rejects(call(['resume',blocked.id,'--max-attempts','4']))
+  assert.equal((await call(['resume',blocked.id,'--execute'])).result,'budget')
+  const done = await call(['resume',blocked.id,'--execute','--max-attempts','4'],correcting({texts:['second\n']}))
+  assert.deepEqual([done.result,done.maxAttempts,done.attempts],['success',4,3])
+})
+
+test('unfinished edits of a timeout are saved and the task starts again',async t=>{
+  const {call,local} = managedFixture(t), tasks = [part('one','tests/test_time.gd')]
+  const late = await call([...managerGoal,'--execute'],crew({tasks,worker:(_,__,dir)=>{ writeFileSync(join(dir,'tests/test_time.gd'),'# half\n'); return 'timeout' }}))
+  assert.equal(late.result,'blocked')
+  const log = []
+  const done = await call(['resume',late.id,'--execute'],crew({tasks,log}))
+  assert.equal(done.result,'success',JSON.stringify(done.stop))
+  assert.equal(log.filter(l=>l.includes(':')).length,1)
+  assert.equal(readFileSync(join(local,'blocked',late.id,'one-stopped-1/files/tests/test_time.gd'),'utf8'),'# half\n')
+})
+
+test('set-aside tasks are put back on resume and free the tasks that waited for them',async t=>{
+  const {call,git,local,base} = managedFixture(t)
+  const tasks = [part('one','tests/test_new.gd'),part('two','tests/test_two.gd',['one']),part('three','tests/test_three.gd')]
+  const partial = await call([...managerGoal,'--execute'],crew({tasks,gut:s=>s !== 'test_one'}))
+  assert.equal(partial.result,'partial')
+  const log = []
+  const done = await call(['resume',partial.id,'--execute'],crew({tasks,log}))
+  assert.equal(done.result,'success',JSON.stringify(done.stop))
+  assert.deepEqual(log.filter(l=>l.includes(':')).map(l=>l.split(':')[0]),['two'])
+  assert.deepEqual(done.tasks.map(x=>x.status),['done','done','done'])
+  assert.equal(git(['rev-list','--count',`${base}..${done.branch}`]).trim(),'3')
+  assert.ok(existsSync(join(local,'blocked',partial.id,'one-stopped-1')) && !existsSync(join(local,'blocked',partial.id,'one')))
+  assert.equal((await call(['resume',partial.id])).tasks[0].status,'done')
+  assert.deepEqual((await call(['history'])).skipped,[])
 })
 
 test('unapproved high risk waits for a human; bad decisions and exhausted budgets stop',async t=>{

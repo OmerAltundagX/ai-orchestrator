@@ -178,11 +178,23 @@ node $cli visual 30 --execute --approve
 
 Queues live in ignored `local/queues`. Treat them as private. They contain task instructions, scopes, bounded redacted worker summaries, validation exit codes and counts, and checkpoint IDs. Dependent tasks receive only their direct prerequisites' sanitized summaries and structured results. Worker text is untrusted and cannot change the queue, choose a command, or approve a task. Redaction is pattern-based. Keep secrets out of goals and tasks.
 
-A clean worker failure can be retried by resuming while budget remains. A timeout, unexpected change, failed validation (after the one correction round in a managed queue), or failed checkpoint blocks further automation and preserves the worktree for review. See Set aside for the managed queues that go on.
+A clean worker failure can be retried by resuming while budget remains. A timeout, unexpected change, failed validation (after the one correction round in a managed queue), or failed checkpoint stops the queue and preserves the worktree for review. See Set aside for the managed queues that go on.
 
 An interrupted run (Ctrl+C, a closed terminal, a computer switched off) can be resumed. `resume <id> --execute` saves the partial edits in `local/blocked/<queue-id>/<task>-interrupted-<n>`, returns the worktree to the last commit and repeats the task. The interrupted attempt still counts against the budget. Edits outside the task's scope or an unfinished commit still stop for a person. `local/lock` names the process that holds it and the processes that one started. The next run takes over a lock whose processes are all gone. Clear it by hand only if it has no `owner.json` and nothing is running.
 
-Start a new goal after resolving a blocked queue.
+### Continuing a stopped queue
+
+`resume <id> --execute` also continues a `blocked` or `partial` queue. Nothing is redone that does not have to be:
+
+- **Finished edits** are checked again first: import, targeted GUT and, in a managed queue, the manager's review. No worker runs, so a false alarm or a problem you fixed by hand in the worktree costs no worker attempt from the AI limits. If the check fails again, a managed queue gets one more correction round.
+- **Edits the manager rejected** and that are still the same go straight to the correction round.
+- **Unfinished edits** (a timeout, a worker that failed half-way) are saved in `local/blocked/<queue-id>/<task>-stopped-<n>` and the task starts again.
+- **Set-aside tasks** of a `partial` queue are put back and treated the same way, and the tasks that depended on them can run. If a later task changed the same file, the task starts afresh. The copy moves to `<task>-stopped-<n>`.
+- **A failed final check** runs again.
+
+`diagnose` reports a `cause`: `tools` when an import, test run or model could not work properly, `work` when the change itself failed a check or a review, and `unclear` otherwise. `summary` says the same in words.
+
+Each try counts as one attempt. Add `--max-attempts` or `--max-manager-calls` to raise a used-up budget. Edits outside the task's scope, too many changed files and unexpected commits still stop: remove them by hand, then resume.
 
 ### Cleaning up
 

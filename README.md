@@ -77,7 +77,7 @@ It ends with a short summary: what is done, what was set aside, the tokens used 
 | Command | What it does |
 | --- | --- |
 | `manage '<goal>'` | Preview. Add `--prepare` to plan, or `--execute` to plan and run. |
-| `resume <queue-id>` | Show a saved plan. Add `--execute` to run or continue it. |
+| `resume <queue-id>` | Show a saved plan. Add `--execute` to run it, or to continue a stopped one. |
 | `summary <queue-id>` | Show the result, token use and next step in a few lines. |
 | `diagnose <queue-id>` | Explain why a queue stopped and what to inspect. |
 | `health` | Check the project, tools and settings. |

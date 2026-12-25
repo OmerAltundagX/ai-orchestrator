@@ -96,11 +96,11 @@ export function health(project, local, env, {gitRun=gitCommand, isFile=path=>sta
 
 const hints = {
   approval:'Review the exact task scope and obtain explicit approval.',
-  budget:'Review remaining tasks and attempt history. Do not raise limits automatically.',
+  budget:'Review remaining tasks and attempt history. To go on, resume with a higher --max-attempts or --max-manager-calls.',
   scheduling:'Inspect health and quota reports for unavailable tiers or subscription restrictions.',
   interrupted:'The run was interrupted, or is still active (see health). Resume the queue to repeat the task; its partial edits are saved first.',
-  blocked:'Inspect the preserved worktree and scope. Do not resume this queue.',
-  partial:'Review the set-aside changes listed under setAside. The other tasks are committed on the branch. Plan a new goal for the rest.',
+  blocked:'Inspect the preserved worktree and scope. Resuming checks the finished edits again and allows one more correction. Edits outside the task scope must be removed by hand first.',
+  partial:'Review the set-aside changes listed under setAside. The other tasks are committed on the branch. Resume the queue to try the set-aside tasks again.',
   'final-check':'The final check was interrupted. Resume the queue to repeat it.',
   retry:'Review the worker failure and remaining budget before considering a retry.',
   complete:'Review the branch diff and validation evidence before integration.',
@@ -117,9 +117,22 @@ const workerHints = {
   'worker-failed':'Inspect the sanitized worker error in the queue preview.'
 }
 
+// Did a tool break, or is the work itself wrong? 'unclear' when the record does not settle it.
+export function stopCause(info) {
+  const {stage, reason} = info
+  if (!['blocked', 'partial', 'retry'].includes(info.state)) return undefined
+  if (stage === 'gut') return ['success', 'failed', 'unverified'].includes(reason) && info.count > 0
+    ? info.passing < info.count ? 'work' : 'tools' : ['success', 'failed'].includes(reason) ? 'unclear' : 'tools'
+  if (['process-failed', 'missing-or-incomplete-scan', 'manager-failed', 'quota', 'auth', 'model', 'launch', 'timeout', 'worker-failed'].includes(reason)) return 'tools'
+  return ['review-findings', 'error-markers', 'review-rejected', 'correction-unchanged', 'unexpected-changes', 'context-limit'].includes(reason) || stage === 'final-check'
+    ? 'work' : 'unclear'
+}
+
 // present: {worktree, branch} as found on disk now; worktree is null when the queue never made one.
 export function diagnose(report, present) {
-  const result = diagnoseQueue(report)
+  const found = diagnoseQueue(report)
+  const cause = stopCause(found)
+  const result = {...found, ...(cause ? {cause} : {})}
   if (!present) return result
   const output = {...result, preserved:present}
   if (present.worktree !== false) return output
@@ -166,7 +179,7 @@ function diagnoseQueue(report) {
   if (state === 'blocked' || state === 'partial') {
     const msg = report.stop.message ?? ''
     if (/^Manager rejected/.test(msg)) return {...output,stage:'manager',reason:'review-rejected',
-      decision:task?.managerReview?.reason ?? task?.correction?.reason,inspect:'Read the manager reason and the preserved diff before deciding on a new goal.'}
+      decision:task?.managerReview?.reason ?? task?.correction?.reason,inspect:'Read the manager reason and the preserved diff before resuming.'}
     if (/^Manager /.test(msg)) return {...output,stage:'manager',reason:'manager-failed',
       inspect:'Check the manager models, quota snapshots and sign-in of Codex and Claude.'}
     if (/^Worker /.test(msg)) return {...output,stage:'worker',reason:'incomplete-or-unverified',
@@ -174,7 +187,7 @@ function diagnoseQueue(report) {
     if (/^(Unexpected Git change|Changed-file limit|Validation changed)/.test(msg))
       return {...output,stage:'scope',reason:'unexpected-changes'}
     if (/The correction changed nothing/.test(msg)) return {...output,stage:task?.correction?.source,reason:'correction-unchanged',
-      inspect:'Read the correction reason and the preserved diff before deciding on a new goal.'}
+      inspect:'Read the correction reason and the preserved diff before resuming.'}
   }
   return output
 }
