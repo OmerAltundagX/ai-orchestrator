@@ -22,6 +22,8 @@ import { readManagerPlan, readReview } from './manager.mjs'
 import { scanGodotOutput, stopChildren, validation, watchChildren, run, worker, weeklyRemaining, readCodexWeekly, claudeWeekly, readClaudeWeekly } from './process.mjs'
 import { gitCommand, createWorktree, setAside } from './worktree.mjs'
 import { readShots, shotOptions, takeShots } from './visual.mjs'
+import { findQueue } from './queues.mjs'
+import { commands, errorText, optionNames, readableKeys, readableText } from './readable.mjs'
 import { acquireLock, lockState, recordOwner, releaseLock } from './lock.mjs'
 import { spawn, spawnSync } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
@@ -1081,7 +1083,7 @@ test('summary of a saved plan and of an approval pause gives the exact command',
   const {call} = managedFixture(t)
   const fake = team({plan:{tasks:[{...doc,risk:'high'}]}})
   const saved = await call([...managerGoal,'--prepare'],fake)
-  assert.match((await call(['summary',saved.id])).text,new RegExp(`PENDING: 0 of 1 task done[^]*README.md; high risk, needs your approval[^]*resume ${saved.id} --execute$`))
+  assert.match((await call(['summary',saved.id])).text,new RegExp(`PENDING: 0 of 1 task done[^]*README.md; high risk, needs your approval[^]*resume ${saved.id.slice(0,8)} --execute$`))
   await call(['resume',saved.id,'--execute'],fake)
   assert.match((await call(['summary',saved.id])).text,new RegExp(`^APPROVAL[^]*--approve-task docs$`))
   assert.equal(progressLine({phase:'running',task:'docs',model:'mock'}),'docs: working with mock')
@@ -2518,4 +2520,92 @@ test('diagnose reports a removed worktree and branch instead of pointing at them
   assert.deepEqual(fresh.preserved,{worktree:null,branch:false})
   assert.equal(fresh.state,'pending')
   assert.match(fresh.next,/saved plan/)
+})
+
+test('a job can be named by the start of its ID or as the last one',async t=>{
+  const {call,local} = managedFixture(t)
+  await assert.rejects(call(['summary','last']),/no saved job yet/)
+  const queue = join(local,'queues'), ids = ['abcd1111','abcd2222','ffff3333'].map(start=>`${start}-0000-4000-8000-000000000000`)
+  const saved = await call([...managerGoal,'--prepare'],team({plan:{tasks:[doc]}}))
+  for (const name of ['last','son',saved.id.slice(0,8),saved.id]) {
+    assert.equal((await call(['summary',name])).id,saved.id,name)
+    assert.equal((await call(['diagnose',name])).id,saved.id,name)
+  }
+  const done = await call(['resume','last','--execute'],team({plan:null}))
+  assert.deepEqual([done.id,done.result],[saved.id,'success'])
+  for (const id of ids) writeFileSync(join(queue,`${id}.json`),'{}')
+  writeFileSync(join(queue,`${ids[2]}.json.backup-1`),'{}')
+  assert.equal(findQueue(local,'abcd1'),ids[0])
+  assert.equal(findQueue(local,'ffff'),ids[2])
+  assert.throws(()=>findQueue(local,'abcd'),/Several saved jobs/)
+  assert.throws(()=>findQueue(local,'9999999999'),/No saved job starts with/)
+  // Too short or no ID at all: left to the command, which refuses it.
+  for (const name of ['abc','../config','ABCD1']) assert.equal(findQueue(local,name),name)
+  await assert.rejects(call(['summary','../config']),/valid queue ID/)
+  // Removing takes a real name, never "the last one".
+  for (const name of ['last','son']) await assert.rejects(call(['clean',name,'--execute']),/by its ID/)
+  assert.ok(existsSync(done.worktree))
+  assert.equal((await call(['clean',saved.id.slice(0,8)])).items[0].id,saved.id)
+})
+
+test('summary, diagnose and history know when a job is merged or its copy is gone',async t=>{
+  const {call,git,cwd} = managedFixture(t)
+  const done = await call([...managerGoal,'--execute'],team({plan:{tasks:[doc]}}))
+  const id = done.id.slice(0,8), text = async ()=>(await call(['summary',id])).text
+  const job = async ()=>(await call(['history'])).jobs[0]
+  assert.match(await text(),/^SUCCESS[^]*Next: Review the branch, then merge it yourself\.$/)
+  assert.ok((await text()).includes(`\n${managerGoal[1]}\n`))
+  assert.deepEqual([(await job()).goal,(await job()).state,(await job()).merged],[managerGoal[1],'success',false])
+  assert.ok(Date.now()-Date.parse((await job()).created) < 600000)
+  git(['merge','-q','--ff-only',done.branch])
+  assert.match(await text(),/already merged\. To remove its working copy: node cli\.mjs clean --execute$/)
+  assert.equal((await job()).merged,true)
+  await call(['clean','--execute'])
+  const after = await text()
+  assert.match(after,/Next: Nothing, this job is already merged\.$/)
+  assert.ok(after.includes(`git -C "${cwd.replaceAll('\\','/')}" diff`) && !after.includes('Branch:'))
+  assert.match(readableText(await call(['diagnose',id])),/^DONE: [^]*already merged/)
+  // Work that was never finished and whose copy is gone cannot be continued.
+  const open = await call([...managerGoal,'--execute'],team({plan:{tasks:[{...doc,id:'other',risk:'high'}]}}))
+  await call(['clean',open.id,'--execute'])
+  assert.match((await call(['summary',open.id])).text,/^APPROVAL[^]*Start a new goal instead\.$/)
+  assert.match(readableText(await call(['diagnose',open.id]),'tr'),/yeni bir hedef ver\.$/)
+})
+
+test('help, mistyped commands and options lead to the right command',async t=>{
+  const {call,local} = fixture(t)
+  const help = await call([])
+  for (const args of [['help'],['--help'],['-h'],['summary','--help']]) assert.equal((await call(args)).text,help.text)
+  for (const name of ['manage','resume','summary','list','clean','health']) assert.ok(help.text.includes(name),name)
+  writeFileSync(join(local,'config.json'),JSON.stringify({...config,language:'tr'}))
+  assert.match((await call(['help'])).text,/^Kullanım:/)
+  const message = async args=>{ try { await call(args) } catch (error) { return error.message } }
+  assert.equal(await message(['sumary']),'Unknown command "sumary". Did you mean "summary"?')
+  assert.equal(await message(['something']),'Unknown command "something"')
+  assert.equal(await message(['health','--projct','x']),'Unknown option "--projct". Did you mean "--project"?')
+  assert.equal(await message(['health','--project']),'Check the value of "--project"')
+  assert.ok(!(await message(['\u001b[31mred'])).includes('\u001b'))
+  assert.match(errorText(await message(['sumary']),'tr'),/^"sumary" diye bir komut yok\. "summary" mi demek istedin\?\nBütün komutlar: /)
+  assert.equal(errorText('Something new'),'Something new')
+  // Every known command gets past the name check.
+  for (const name of commands.filter(name=>name !== 'help')) assert.doesNotMatch(await message([name]) ?? '',/Unknown command/)
+  assert.equal(new Set(optionNames).size,optionNames.length)
+})
+
+test('reports have a readable text in both languages',async t=>{
+  assert.deepEqual(readableKeys.tr,readableKeys.en)
+  const {call} = managedFixture(t)
+  assert.equal(readableText(await call(['history'])),'No jobs yet.')
+  const saved = await call([...managerGoal,'--prepare'],team({plan:{tasks:[doc]}}))
+  const reports = [await call(['manage',managerGoal[1]]),await call(['diagnose',saved.id])]
+  await call(['resume',saved.id,'--execute'],crew({tasks:[doc],review:()=>false}))
+  for (const args of [['quota'],['workers'],['history'],['projects'],['health'],['diagnose','last'],['pause-worker','claude'],['gut','test_time']]) reports.push(await call(args))
+  reports.push({action:'gut',result:'failed',durationMs:4200,output:'1 failing\n'})
+  for (const report of reports) for (const language of ['en','tr']) {
+    const text = readableText(report,language)
+    assert.ok(text && !/undefined|null|NaN|\[object/.test(text),`${report.action} ${language}: ${text}`)
+  }
+  assert.equal(readableText(reports.at(-1)),'1 failing\n\nTests failed (4 s)')
+  assert.ok(readableText(reports[4]).includes(managerGoal[1]))
+  assert.equal(readableText({action:'task'}),null)
 })

@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, mkdirSync, readFileSync, appendFileSync, rmdirSync } from 'node:fs'
+import { lstatSync, mkdirSync, readFileSync, appendFileSync, rmdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { parseArgs } from 'node:util'
@@ -14,20 +14,27 @@ import { lessonsCommand } from './lessons.mjs'
 import { listCommand } from './worklist.mjs'
 import { notify } from './notify.mjs'
 import { describeProjects, directProject, loadProjects, selectProject, toolsFor } from './project.mjs'
+import { findQueue, whereIs } from './queues.mjs'
+import { checkCommand, errorText, helpText, optionError, readableText } from './readable.mjs'
 import { cleanText, isQueueReport, lessonsText, listNotice, listText, progressLine, readLanguage, summaryFor } from './summary.mjs'
 
 const home = join(import.meta.dirname, 'local')
 let held = null   // the lock this process holds
 
 export async function main(argv, cwd, execute = run, env = process.env, adapters = {}) {
-  const {values, positionals} = parseArgs({args:argv, allowPositionals:true, options:{
+  let parsed
+  try { parsed = parseArgs({args:argv, allowPositionals:true, options:{
     execute:{type:'boolean'}, approve:{type:'boolean'}, tier:{type:'string'},
     prepare:{type:'boolean'}, 'approve-task':{type:'string'}, 'max-tasks':{type:'string'},
-    'max-attempts':{type:'string'}, 'max-manager-calls':{type:'string'}, project:{type:'string'}
-  }})
-  const [action,arg] = positionals
+    'max-attempts':{type:'string'}, 'max-manager-calls':{type:'string'}, project:{type:'string'}, help:{type:'boolean', short:'h'}
+  }}) } catch (error) { throw optionError(error) }
+  const {values, positionals} = parsed
+  const action = positionals[0]
+  let arg = positionals[1]
   // A registered project (local/projects.json) or, for tests, a working directory used directly.
   const local = cwd === undefined ? home : join(cwd, 'tools', 'ai-orchestrator', 'local')
+  if (action === 'help' || action === undefined || values.help) return {action:'help', dryRun:true, text:helpText(readLanguage(local))}
+  checkCommand(action)
   const registry = cwd === undefined ? loadProjects(home) : null
   if (action === 'projects') {
     check(!Object.keys(values).length && positionals.length === 1)
@@ -37,6 +44,8 @@ export async function main(argv, cwd, execute = run, env = process.env, adapters
   const findProject = name => registry ? selectProject(registry, name) : directProject(cwd)
   const project = findProject(values.project)
   const {project:_selected, ...options} = values
+  if (['resume','summary','diagnose','clean'].includes(action)) arg = findQueue(local, arg, action !== 'clean')
+  const gitRun = adapters.gitRun ?? gitCommand
   if (['health','quota','diagnose','summary','history','workers'].includes(action)) {
     check(!Object.keys(options).length && positionals.length === (['diagnose','summary'].includes(action) ? 2 : 1) &&
       (values.project === undefined || ['health','diagnose','summary'].includes(action)))
@@ -45,7 +54,7 @@ export async function main(argv, cwd, execute = run, env = process.env, adapters
     const limits = ['quota','workers'].includes(action)
       ? await readLimits(readConfig(local), adapters.readWeekly ?? readWeeklyLimit) : {}
     if (action === 'quota') return quota(local, env, limits)
-    if (action === 'history') return history(project,local,findProject)
+    if (action === 'history') return history(project,local,findProject,gitRun)
     if (action === 'workers') {
       const {providers,routes} = quota(local,env,limits)
       const {tasks,runs,performance,skipped} = await history(project,local,findProject)
@@ -54,13 +63,10 @@ export async function main(argv, cwd, execute = run, env = process.env, adapters
         outstanding:tasks.filter(t=>t.status !== 'done'),recent:runs.slice(0,10)}
     }
     const report = await goalCommand({action:'resume', arg, values:options, project, findProject, local, execute, env})
-    if (action === 'summary') return {action, dryRun:true, id:report.id, text:summaryFor(report, local)}
-    // Operators may clean up worktrees and branches; report what is still there.
-    const gitRun = adapters.gitRun ?? gitCommand
-    const root = (report.project ? findProject(report.project) : project).root
-    let branch = false
-    try { gitRun(root, ['rev-parse', '--verify', '--quiet', `refs/heads/${report.branch}`]); branch = true } catch {}
-    return diagnose(report, {worktree: report.worktree ? existsSync(report.worktree) : null, branch})
+    // Operators may merge the work or clean up worktrees and branches; report what is still there.
+    const place = whereIs(report, gitRun, (report.project ? findProject(report.project) : project).root)
+    if (action === 'summary') return {action, dryRun:true, id:report.id, text:summaryFor(report, local, place)}
+    return diagnose(report, {worktree:place.worktree, branch:place.branch, ...(place.merged ? {merged:true} : {})})
   }
   const goal = ['goal','submit','resume','manage'].includes(action)
   const control = ['pause-worker','enable-worker'].includes(action)
@@ -96,7 +102,7 @@ export async function main(argv, cwd, execute = run, env = process.env, adapters
       }
       return {action,provider:arg,dryRun:!values.execute,previouslyPaused:Boolean(current),requestedPause:paused}
     }
-    if (action === 'clean') return clean({local, id:arg, execute:values.execute === true, gitRun:adapters.gitRun ?? gitCommand,
+    if (action === 'clean') return clean({local, id:arg, execute:values.execute === true, gitRun,
       projects:registry && !values.project ? registry.projects : [project]})
     if (action === 'lessons') return lessonsCommand({local, project:project.name, arg, execute:values.execute === true})
     if (action === 'list') {
@@ -145,15 +151,17 @@ if (import.meta.main) {
     const language = readLanguage(home)
     const progress = event => { const line = progressLine(event, language); if (line) console.error(line) }
     const report = await main(argv, undefined, undefined, undefined, readable ? {progress} : {})
-    if (report.action === 'summary') console.log(argv.length === process.argv.length - 2 ? report.text : JSON.stringify(report,null,2))
+    const text = readable ? readableText(report, language) : null
+    if (['summary','help'].includes(report.action)) console.log(argv.length === process.argv.length - 2 ? report.text : JSON.stringify(report,null,2))
     else if (readable && report.action === 'clean') console.log(cleanText(report, language))
     else if (readable && report.action === 'lessons') console.log(lessonsText(report, language))
     else if (readable && report.action === 'list') console.log(listText(report, language))
     else if (readable && isQueueReport(report)) console.log('\n' + summaryFor(report, home))
-    else console.log(JSON.stringify(report,null,2))
+    else console.log(text ?? JSON.stringify(report,null,2))
     if (report.result && !['success','preview','prepared'].includes(report.result)) process.exitCode = 1
   } catch (error) {
-    console.error(error.constructor === Error && !error.code ? error.message : 'Invalid input, configuration, history or filesystem access')
+    const message = error.constructor === Error && !error.code ? error.message : 'Invalid input, configuration, history or filesystem access'
+    console.error(process.stderr.isTTY === true ? errorText(message, readLanguage(home)) : message)
     process.exitCode = 1
   }
 }

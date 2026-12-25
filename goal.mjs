@@ -55,7 +55,8 @@ function cleanSummary(text, hide = []) {
 
 function report(queue, result, dryRun = false, cwd = null) {
   return {
-    id: queue.id, result, dryRun, project: queue.project?.name ?? null, branch: queue.branch, worktree: queue.worktree ? cwd : null,
+    id: queue.id, result, dryRun, project: queue.project?.name ?? null,
+    ...(queue.goal ? {goal:queue.goal} : {}), ...(queue.created ? {created:queue.created} : {}), branch: queue.branch, worktree: queue.worktree ? cwd : null,
     base: queue.base, head: queue.head, attempts: queue.attempts, maxAttempts: queue.maxAttempts,
     maxTasks: queue.maxTasks, stop: queue.stop,
     ...(queue.finalCheck ? {finalCheck:queue.finalCheck} : {}),
@@ -80,6 +81,8 @@ function validateQueue(queue, id, project) {
     Number.isSafeInteger(queue.attempts) && queue.attempts >= 0 && queue.attempts <= queue.maxAttempts &&
     queue.results && typeof queue.results === 'object' && !Array.isArray(queue.results),
     'Invalid queue state')
+  check((queue.goal === undefined || typeof queue.goal === 'string') &&
+    (queue.created === undefined || Number.isFinite(Date.parse(queue.created))), 'Invalid queue state')
   check(queue.project === undefined || (queue.project && Object.keys(queue.project).sort().join() === 'name,root' &&
     queue.project.name === project.name && queue.project.root === project.root),
     'Queue belongs to another project or its root moved')
@@ -536,7 +539,8 @@ export async function goalCommand({action, arg, values, project, findProject = (
     }
     const overlap = [...new Set(tasks.flatMap(task => task.files))].filter(file => uncommitted.includes(file))
     if (overlap.length) progress({phase:'overlap', files:overlap})
-    queue = {version:1, id, project:{name:project.name, root:project.root}, branch, base, head:base, worktree:isolated,
+    queue = {version:1, id, created:new Date().toISOString(), ...(direct ? {} : {goal:arg.trim()}),
+      project:{name:project.name, root:project.root}, branch, base, head:base, worktree:isolated,
       generated:false, maxTasks, maxAttempts, attempts:0, tasks, results:Object.create(null),
       ...(managed ? {managed} : {})}
     mkdirSync(dir, {recursive:true})

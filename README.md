@@ -66,8 +66,8 @@ node cli.mjs health
 # Plan only, then read the tasks it saved
 node cli.mjs manage 'Add a regression test for the time rules' --prepare
 
-# Run the plan, using the queue ID from the output
-node cli.mjs resume <queue-id> --execute
+# Run the plan. "last" is the job you saved last
+node cli.mjs resume last --execute
 ```
 
 It ends with a short summary: what is done, what was set aside, the tokens used and the command that shows the changes. Review them and merge yourself when you are happy. Add `--json` for the full report. For Turkish text, set `language` to `tr` in `local/config.json`.
@@ -76,18 +76,20 @@ It ends with a short summary: what is done, what was set aside, the tokens used 
 
 | Command | What it does |
 | --- | --- |
+| `help` | List the commands. |
 | `manage '<goal>'` | Preview. Add `--prepare` to plan, or `--execute` to plan and run. |
 | `resume <queue-id>` | Show a saved plan. Add `--execute` to run it, or to continue a stopped one. |
 | `summary <queue-id>` | Show the result, token use and next step in a few lines. |
 | `diagnose <queue-id>` | Explain why a queue stopped and what to inspect. |
 | `health` | Check the project, tools and settings. |
-| `quota`, `workers`, `history` | Show estimated use, worker status and past results. |
+| `history` | Show recent jobs with their IDs, and which ones are merged. |
+| `quota`, `workers` | Show the weekly limits left and how each model did. |
 | `list` | Show the work list. `list add '<goal>' --execute` adds a goal, `list run --execute` runs them one after another and shows a desktop notice at the end. |
 | `clean` | List old job branches and worktrees that can go. Add `--execute` to remove them. |
 | `lessons` | List what earlier jobs in the project taught. `lessons <number> --execute` forgets one. |
 | `gut <test> --execute` | Run one GUT test script without AI. |
 
-Run each as `node cli.mjs <command>`. Add `--project NAME` to `manage`, `health` or `gut` to use a project other than the default.
+Run each as `node cli.mjs <command>`. For `<queue-id>` the first 4 or more characters are enough, or `last` for the latest job (not for `clean`). Add `--project NAME` to `manage`, `health` or `gut` to use a project other than the default.
 
 ## Limits and safety
 

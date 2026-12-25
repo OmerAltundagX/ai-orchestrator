@@ -79,7 +79,7 @@ node $cli goal 'Fix the spelling typo in the project README'
 # Explicitly run the read-only subscription planner and save a queue for review.
 node $cli goal 'Add a focused regression test for an existing time rule' --prepare --max-tasks 3 --max-attempts 4
 
-# Copy the queue ID from the JSON result.
+# The queue ID from the result, its first 4 or more characters, or last.
 $id = '<queue-id>'
 node $cli resume $id
 node $cli resume $id --execute
@@ -141,6 +141,14 @@ A goal that is blocked, needs an approval or could not be planned is left for yo
 
 A desktop notice appears when the run ends. It stays on this computer and holds only counts or the reason for a stop. Set `"notify": false` in `local/config.json` to turn it off.
 
+## Naming a job
+
+`resume`, `summary`, `diagnose` and `clean` take the full queue ID or its first 4 or more characters. If several queues start the same, the command stops and asks for more. `last` (or `son`) means the queue that was saved last, by the time of its file. `clean` does not accept it, so nothing is removed by mistake. Reports always hold the full ID.
+
+## Text and JSON
+
+At a terminal, `help`, `health`, `quota`, `workers`, `history`, `projects`, `diagnose`, `summary`, `list`, `lessons`, `clean`, `gut`, `import`, `visual`, the `manage` preview, the worker controls and finished queues print a short text in the configured `language`. Errors are translated too, and a mistyped command or option names the closest one. Pipes, scripts and `--json` get the full JSON report and English errors. Only `help` and `summary` print text there as well, unless `--json` is given.
+
 ## Offline monitoring
 
 These commands return JSON, reject execution flags, leave queues and locks intact and never run an AI model or Godot. `quota` and `workers` ask the CLIs of providers set to `"auto"` for their weekly limit; the others are fully offline.
@@ -150,9 +158,9 @@ These commands return JSON, reject execution flags, leave queues and locks intac
 | `node $cli health` | Checks the selected project: Git status, Git LFS (only when used), lock, CLI overrides, `project.godot`, the Godot console, GUT, the visual script and Git Bash (only when configured), worker CLIs and scheduling. Exit 1 means attention is needed. `uncommitted` counts files that new queues will not see. |
 | `node $cli projects` | Registered projects, the default, and what each one provides. |
 | `node $cli quota` | Shows the weekly limit left (`remainingSource` says live or manual), provider blockers, configured worker tiers, worker and planner counts, estimated units and current routing by tier. |
-| `node $cli summary $id` | Prints a short text for a saved queue: task results, set-aside changes, tokens, budgets and the next step. |
-| `node $cli diagnose $id` | Validates a saved queue and reports its state, available failure evidence and next inspection step. `preserved` says whether the queue's worktree (`null` if it was never created) and branch still exist, and the advice follows it after cleanup. Reading a report never retries work. |
-| `node $cli history` | Task outcomes, attempts newest first and model performance by provider and category. |
+| `node $cli summary $id` | Prints a short text for a saved queue: task results, set-aside changes, tokens, budgets and the next step. It also sees when the work is already merged or its working copy was removed. |
+| `node $cli diagnose $id` | Validates a saved queue and reports its state, available failure evidence and next inspection step. `preserved` says whether the queue's worktree (`null` if it was never created) and branch still exist, and whether it is `merged`, and the advice follows it after cleanup. Reading a report never retries work. |
+| `node $cli history` | `jobs` (newest first, with goal, date, state and `merged` for finished ones), task outcomes, attempts newest first and model performance by provider and category. Queues saved before goals were recorded show their task names instead. |
 | `node $cli workers` | CLI dashboard with provider blockers, current tier routes, outstanding tasks, ten recent attempts and performance. |
 
 Performance counts completed attempts divided by all finished worker attempts, including failures and blocks. Duration includes review, validation and checkpoint time. Validation-only runs, unfinished attempts and legacy attempts without model records do not affect rates. Inspect sample sizes and skipped queues. A recorded running state does not prove a live process.

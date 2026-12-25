@@ -132,7 +132,7 @@ export function stopCause(info) {
 export function diagnose(report, present) {
   const found = diagnoseQueue(report)
   const cause = stopCause(found)
-  const result = {...found, ...(cause ? {cause} : {})}
+  const result = {...found, ...(cause ? {cause} : {}), ...(report.stop?.message ? {stopMessage:report.stop.message} : {})}
   if (!present) return result
   const output = {...result, preserved:present}
   if (present.worktree !== false) return output

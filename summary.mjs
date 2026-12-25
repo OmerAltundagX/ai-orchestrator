@@ -1,11 +1,12 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { diagnose } from './monitor.mjs'
+import { shortId } from './queues.mjs'
 
 // Short text for people, in English or Turkish ("language" in local/config.json). Scripts and
 // agents keep getting the full JSON report. Text written by the models is shown as it came.
 const plural = (count, word) => `${count} ${word}${count === 1 ? '' : 's'}`
-const resume = id => `node cli.mjs resume ${id} --execute`
+const resume = id => `node cli.mjs resume ${shortId(id)} --execute`
 
 const limitList = (limits, show) => Object.entries(limits)
   .map(([provider, left]) => `${{claude:'Claude', codex:'ChatGPT'}[provider]} ${show(left)}`).join(', ')
@@ -29,8 +30,12 @@ const languages = {
     message:text => text,
     steps:{
       success:() => 'Review the branch, then merge it yourself.',
+      merged:() => 'Nothing, this job is already merged.',
+      'merged-kept':() => 'This job is already merged. To remove its working copy: node cli.mjs clean --execute',
+      gone:() => 'The working copy of this job was removed, so it cannot go on. Start a new goal instead.',
+      recheck:id => `To check the changes again and correct them once: ${resume(id)}`,
       partial:id => `Review the branch and the set-aside changes. To try the set-aside tasks again: ${resume(id)}`,
-      blocked:id => `See why: node cli.mjs diagnose ${id}. To check the changes again and correct them once: ${resume(id)}`,
+      blocked:id => `See why: node cli.mjs diagnose ${shortId(id)}. To check the changes again and correct them once: ${resume(id)}`,
       prepared:id => `Review the tasks above, then run: ${resume(id)}`,
       pending:id => `Run it: ${resume(id)}`,
       approval:(id, stop) => `Review task ${stop.task}. To approve it: ${resume(id)} --approve-task ${stop.task}`,
@@ -39,7 +44,7 @@ const languages = {
       budget:(id, stop) => `A budget is used up. To go on, raise it: ${resume(id)} ${/^Manager/.test(stop?.message ?? '') ? '--max-manager-calls' : '--max-attempts'} NUMBER`,
       interrupted:id => `The run was interrupted, or is still active. To repeat the task: ${resume(id)}`,
       'final-check':id => `The final check was interrupted. Repeat it: ${resume(id)}`,
-      other:id => `See node cli.mjs diagnose ${id}`
+      other:id => `See node cli.mjs diagnose ${shortId(id)}`
     },
     clean:{
       result:{'would-remove':'can be removed', removed:'removed', kept:'kept', failed:'not removed'},
@@ -54,7 +59,7 @@ const languages = {
     list:{empty:'The list is empty. Add a goal: node cli.mjs list add "<goal>" --execute', state:{waiting:'WAITING', failed:'NOT PLANNED', unknown:'UNKNOWN', 'no-model':'NO MODEL'},
       added:goal => `Added: ${goal}`, removed:goal => `Removed from the list: ${goal}`, preview:'Nothing was saved. To do it, add --execute.',
       stopped:why => `The list stopped and keeps its place: ${why}`, run:'Run the waiting goals one after another: node cli.mjs list run --execute',
-      look:id => `node cli.mjs summary ${id}`, notice:(done, attention) => [`${plural(done, 'goal')} finished`, attention ? `${attention} need${attention === 1 ? 's' : ''} your attention` : 'Review the branches when you are ready'],
+      look:id => `node cli.mjs summary ${shortId(id)}`, notice:(done, attention) => [`${plural(done, 'goal')} finished`, attention ? `${attention} need${attention === 1 ? 's' : ''} your attention` : 'Review the branches when you are ready'],
       noticeStopped:'The work list stopped'},
     progress:{
       planning:e => `Planning with ${e.model}`,
@@ -75,7 +80,7 @@ const languages = {
       limits:e => `Weekly limit left: ${limitList(e.limits, left => left === null ? 'unknown' : `${left}%`)}`,
       'manager-low':e => `ChatGPT weekly limit: ${e.remaining}% left, below ${e.minimum}%. ${e.model} is the manager now`,
       'manager-limit-unknown':e => `The ChatGPT weekly limit could not be read, continuing with ${e.model}`,
-      planned:e => `Planned ${plural(e.tasks, 'task')}, queue ${e.id}`,
+      planned:e => `Planned ${plural(e.tasks, 'task')}, job ${shortId(e.id)}`,
       running:e => `${e.task}: working${e.model ? ` with ${e.model}` : ''}`,
       correction:e => `${e.task}: correcting with ${e.model}. ${e.reason}`,
       failover:e => `${e.task}: ${e.from} could not run (${e.reason}), continuing with ${e.model}`,
@@ -102,8 +107,12 @@ const languages = {
     message:text => turkishMessages.reduce((out, [from, to]) => out.replace(from, () => to), text),
     steps:{
       success:() => 'Dalı incele, sonra kendin birleştir.',
+      merged:() => 'Yapılacak bir şey yok, bu iş zaten birleştirilmiş.',
+      'merged-kept':() => 'Bu iş zaten birleştirilmiş. Çalışma kopyasını silmek için: node cli.mjs clean --execute',
+      gone:() => 'Bu işin çalışma kopyası silinmiş, sürdürülemez. Bunun yerine yeni bir hedef ver.',
+      recheck:id => `Değişiklikleri yeniden denetlemek ve bir kez düzeltmek için: ${resume(id)}`,
       partial:id => `Dalı ve ayrılan değişiklikleri incele. Ayrılan görevleri yeniden denemek için: ${resume(id)}`,
-      blocked:id => `Nedenine bak: node cli.mjs diagnose ${id}. Değişiklikleri yeniden denetlemek ve bir kez düzeltmek için: ${resume(id)}`,
+      blocked:id => `Nedenine bak: node cli.mjs diagnose ${shortId(id)}. Değişiklikleri yeniden denetlemek ve bir kez düzeltmek için: ${resume(id)}`,
       prepared:id => `Yukarıdaki görevleri incele, sonra çalıştır: ${resume(id)}`,
       pending:id => `Çalıştır: ${resume(id)}`,
       approval:(id, stop) => `Şu görevi incele: ${stop.task}. Onaylamak için: ${resume(id)} --approve-task ${stop.task}`,
@@ -112,7 +121,7 @@ const languages = {
       budget:(id, stop) => `İzin verilen sınır doldu. Devam etmek için sınırı artır: ${resume(id)} ${/^Manager/.test(stop?.message ?? '') ? '--max-manager-calls' : '--max-attempts'} SAYI`,
       interrupted:id => `İş yarıda kesildi ya da hâlâ çalışıyor. Kaldığı görevden devam etmek için: ${resume(id)}`,
       'final-check':id => `Son kontrol yarıda kaldı. Tekrarla: ${resume(id)}`,
-      other:id => `Ayrıntı: node cli.mjs diagnose ${id}`
+      other:id => `Ayrıntı: node cli.mjs diagnose ${shortId(id)}`
     },
     clean:{
       result:{'would-remove':'silinebilir', removed:'silindi', kept:'duruyor', failed:'silinemedi'},
@@ -127,7 +136,7 @@ const languages = {
     list:{empty:'Liste boş. Hedef eklemek için: node cli.mjs list add "<hedef>" --execute', state:{waiting:'SIRADA', failed:'PLANLANAMADI', unknown:'BİLİNMİYOR', 'no-model':'YÖNETİCİ ÇALIŞAMADI'},
       added:goal => `Eklendi: ${goal}`, removed:goal => `Listeden çıkarıldı: ${goal}`, preview:'Henüz kaydedilmedi. Kaydetmek için --execute ekle.',
       stopped:why => `Liste durdu, kaldığı yer saklandı: ${why}`, run:'Sıradaki hedefleri art arda çalıştırmak için: node cli.mjs list run --execute',
-      look:id => `node cli.mjs summary ${id}`, notice:(done, attention) => [`${done} hedef bitti`, attention ? `${attention} hedef sana bakmayı bekliyor` : 'Hazır olduğunda dalları inceleyebilirsin'],
+      look:id => `node cli.mjs summary ${shortId(id)}`, notice:(done, attention) => [`${done} hedef bitti`, attention ? `${attention} hedef sana bakmayı bekliyor` : 'Hazır olduğunda dalları inceleyebilirsin'],
       noticeStopped:'İş listesi durdu'},
     progress:{
       planning:e => `Planlanıyor (${e.model})`,
@@ -148,7 +157,7 @@ const languages = {
       limits:e => `Kalan haftalık limit: ${limitList(e.limits, left => left === null ? 'okunamadı' : `%${left}`)}`,
       'manager-low':e => `ChatGPT haftalık limitinin %${e.remaining} kadarı kaldı (sınır %${e.minimum}). Yönetici artık ${e.model}`,
       'manager-limit-unknown':e => `ChatGPT haftalık limiti okunamadı, ${e.model} ile devam ediliyor`,
-      planned:e => `${e.tasks} görev planlandı, iş kimliği: ${e.id}`,
+      planned:e => `${e.tasks} görev planlandı, iş kimliği: ${shortId(e.id)}`,
       running:e => `${e.task}: çalışılıyor${e.model ? ` (${e.model})` : ''}`,
       correction:e => `${e.task}: düzeltiliyor (${e.model}). ${e.reason}`,
       failover:e => `${e.task}: ${e.from} çalışamadı (${e.reason}), ${e.model} devam ediyor`,
@@ -181,7 +190,7 @@ const turkishMessages = [
   [' fails on the final commit', ' son halde geçmiyor']
 ]
 
-const texts = language => Object.hasOwn(languages, language ?? '') ? languages[language] : languages.en
+export const texts = language => Object.hasOwn(languages, language ?? '') ? languages[language] : languages.en
 
 export function readLanguage(local) {
   try { return JSON.parse(readFileSync(join(local, 'config.json'), 'utf8').replace(/^\uFEFF/, '')).language ?? 'en' }
@@ -198,12 +207,13 @@ export function isQueueReport(report) {
   return Boolean(report?.id && report.branch && Array.isArray(report.tasks))
 }
 
-export function summarize(report, rows = [], language = 'en') {
+// `place` says where the work is now (whereIs in queues.mjs). Without it the worktree is there.
+export function summarize(report, rows = [], language = 'en', place = null) {
   const t = texts(language)
   const number = value => value.toLocaleString(t.locale)
   const kind = reportState(report)
   const done = report.tasks.filter(task => task.status === 'done')
-  const lines = [`${t.kind[kind] ?? kind}: ${t.title(done.length, report.tasks.length, report.project)}`, '']
+  const lines = [`${t.kind[kind] ?? kind}: ${t.title(done.length, report.tasks.length, report.project)}`, ...(report.goal ? [report.goal] : []), '']
   const aside = new Set()
   for (const task of report.tasks) {
     const blockedBy = task.dependsOn.find(dep => aside.has(dep))
@@ -246,9 +256,14 @@ export function summarize(report, rows = [], language = 'en') {
   }
   lines.push(t.budget(report.attempts, report.maxAttempts) +
     (report.manager ? t.managerBudget(report.manager.calls, report.manager.maxCalls) : ''))
-  if (done.length && report.worktree) lines.push(`${t.branch}: ${report.branch}`,
-    `${t.changes}: git -C "${report.worktree.replaceAll('\\', '/')}" diff ${report.base.slice(0, 12)} ${report.head.slice(0, 12)}`)
-  lines.push('', `${t.next}: ` + (t.steps[kind] ?? t.steps.other)(report.id, report.stop))
+  const removed = place?.worktree === false
+  if (done.length && report.worktree) {
+    if (!removed || place.branch) lines.push(`${t.branch}: ${report.branch}`)
+    if (!removed || place.branch || place.merged) lines.push(`${t.changes}: git -C "${(removed ? place.root : report.worktree).replaceAll('\\', '/')}" ` +
+      `diff ${report.base.slice(0, 12)} ${report.head.slice(0, 12)}`)
+  }
+  const step = kind === 'success' && place?.merged ? removed ? 'merged' : 'merged-kept' : removed && !(kind === 'success' && place.branch) ? 'gone' : kind
+  lines.push('', `${t.next}: ` + (t.steps[step] ?? t.steps.other)(report.id, report.stop))
   return lines.join('\n')
 }
 
@@ -296,11 +311,11 @@ export function listNotice(report, language = 'en') {
   return report.stopped ? [t.list.noticeStopped, t.message(report.stopped)] : [title, text]
 }
 
-export function summaryFor(report, local) {
+export function summaryFor(report, local, place = null) {
   let rows = []
   try { rows = readFileSync(join(local, 'history.jsonl'), 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)) }
   catch (error) { if (error.code !== 'ENOENT') throw error }
-  return summarize(report, rows, readLanguage(local))
+  return summarize(report, rows, readLanguage(local), place)
 }
 
 // One readable line per progress event; null for events that say nothing new to a person.

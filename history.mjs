@@ -2,11 +2,14 @@
 import { join } from 'node:path'
 import { goalCommand } from './goal.mjs'
 import { check, recentAttempts, testPath } from './plan.mjs'
+import { whereIs } from './queues.mjs'
+import { reportState } from './summary.mjs'
 import { safeFile } from './worktree.mjs'
 
-// Queues of every registered project; each resume resolves its own project.
-export async function history(project,local,findProject = () => project) {
-  const tasks = [], runs = [], skipped = []
+// Queues of every registered project; each resume resolves its own project. With `gitRun`, finished
+// jobs also say whether their commits reached another branch.
+export async function history(project,local,findProject = () => project,gitRun = null) {
+  const jobs = [], tasks = [], runs = [], skipped = []
   const groups = new Map()
   const assignments = recentAttempts(join(local,'history.jsonl')).filter(row=>row.action === 'task')
   let names
@@ -46,6 +49,10 @@ export async function history(project,local,findProject = () => project) {
         }
       }
       runs.push(...records)
+      const state = reportState(queue), created = queue.created ?? queue.tasks.flatMap(task=>task.runs ?? []).map(run=>run.started).sort()[0]
+      const root = (queue.project ? findProject(queue.project) : project).root
+      jobs.push({id,project:queue.project,state,...(queue.goal ? {goal:queue.goal} : {}),...(created ? {created} : {}),tasks:queue.tasks.map(task=>task.id),
+        ...(gitRun && ['success','partial'].includes(state) ? {merged:whereIs(queue,gitRun,root).merged} : {})})
       for (const task of queue.tasks) tasks.push({id,project:queue.project,task:task.id,status:task.status,
         attempts:task.attempts ?? 0,tests:task.tests?.length ?? 0,reviewPassed:task.review?.passed,
         stop:queue.stop?.task === task.id ? queue.stop.kind : undefined})
@@ -64,6 +71,7 @@ export async function history(project,local,findProject = () => project) {
   const performance = [...groups.values()].map(({total,timed,...g})=>({...g,
     completionPercent:Math.round(100*g.done/g.attempts),averageMs:timed ? Math.round(total/timed) : null}))
   runs.sort((a,b)=>Date.parse(b.started)-Date.parse(a.started))
-  return {action:'history',dryRun:true,tasks,runs,performance,skipped,
+  jobs.sort((a,b)=>(Date.parse(b.created) || 0)-(Date.parse(a.created) || 0))
+  return {action:'history',dryRun:true,jobs,tasks,runs,performance,skipped,
     unattributedAttempts:tasks.reduce((sum,t)=>sum+t.attempts,0)-runs.length}
 }
