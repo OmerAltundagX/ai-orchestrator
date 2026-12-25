@@ -50,6 +50,11 @@ const languages = {
     },
     lessons:{none:project => `No lessons yet for ${project}.`, some:(project, used) => `Lessons for ${project}. The first ${used} are given to planners and workers.`,
       forget:'To forget one: node cli.mjs lessons NUMBER --execute', forgotten:text => `Forgotten: ${text}`, would:text => `Would forget: ${text}\nTo do it, add --execute.`},
+    list:{empty:'The list is empty. Add a goal: node cli.mjs list add "<goal>" --execute', state:{waiting:'WAITING', failed:'NOT PLANNED', unknown:'UNKNOWN'},
+      added:goal => `Added: ${goal}`, removed:goal => `Removed from the list: ${goal}`, preview:'Nothing was saved. To do it, add --execute.',
+      stopped:why => `The list stopped and keeps its place: ${why}`, run:'Run the waiting goals one after another: node cli.mjs list run --execute',
+      look:id => `node cli.mjs summary ${id}`, notice:(done, attention) => [`${plural(done, 'goal')} finished`, attention ? `${attention} need${attention === 1 ? 's' : ''} your attention` : 'Review the branches when you are ready'],
+      noticeStopped:'The work list stopped'},
     progress:{
       planning:e => `Planning with ${e.model}`,
       manager:e => `${e.purpose === 'plan' ? 'Planning' : 'Reviewing'} with ${e.model}`,
@@ -59,6 +64,8 @@ const languages = {
       rechecking:e => `${e.task}: checking the finished changes again, without a worker`,
       shots:e => `${e.task}: taking ${plural(e.count, 'screenshot')} of the game for the review`,
       'shots-before':e => `${e.task}: taking ${plural(e.count, 'screenshot')} of the game before the change`,
+      'list-goal':e => `\nGoal ${e.number} of ${e.all}: ${e.goal}`,
+      'list-failed':e => `Goal ${e.number} could not run: ${e.reason}`,
       lesson:e => `Lesson kept for later jobs: ${e.text}`,
       uncommitted:e => `${plural(e.files, 'uncommitted file')} in the project left alone. This job starts from the last commit`,
       overlap:e => `Also changed in your project, so merging may conflict: ${e.files.join(', ')}`,
@@ -113,6 +120,11 @@ const languages = {
     },
     lessons:{none:project => `${project} için henüz ders yok.`, some:(project, used) => `${project} projesinin dersleri. İlk ${used} tanesi planlayana ve işçilere verilir.`,
       forget:'Birini silmek için: node cli.mjs lessons NUMARA --execute', forgotten:text => `Silindi: ${text}`, would:text => `Silinecek ders: ${text}\nSilmek için --execute ekle.`},
+    list:{empty:'Liste boş. Hedef eklemek için: node cli.mjs list add "<hedef>" --execute', state:{waiting:'SIRADA', failed:'PLANLANAMADI', unknown:'BİLİNMİYOR'},
+      added:goal => `Eklendi: ${goal}`, removed:goal => `Listeden çıkarıldı: ${goal}`, preview:'Henüz kaydedilmedi. Kaydetmek için --execute ekle.',
+      stopped:why => `Liste durdu, kaldığı yer saklandı: ${why}`, run:'Sıradaki hedefleri art arda çalıştırmak için: node cli.mjs list run --execute',
+      look:id => `node cli.mjs summary ${id}`, notice:(done, attention) => [`${done} hedef bitti`, attention ? `${attention} hedef sana bakmayı bekliyor` : 'Hazır olduğunda dalları inceleyebilirsin'],
+      noticeStopped:'İş listesi durdu'},
     progress:{
       planning:e => `Planlanıyor (${e.model})`,
       manager:e => `${e.purpose === 'plan' ? 'Planlanıyor' : 'İnceleniyor'} (${e.model})`,
@@ -122,6 +134,8 @@ const languages = {
       rechecking:e => `${e.task}: hazır değişiklikler yeniden denetleniyor, işçi çalışmıyor`,
       shots:e => `${e.task}: inceleme için oyundan ${e.count} ekran görüntüsü alınıyor`,
       'shots-before':e => `${e.task}: değişiklikten önce oyundan ${e.count} ekran görüntüsü alınıyor`,
+      'list-goal':e => `\nHedef ${e.number}/${e.all}: ${e.goal}`,
+      'list-failed':e => `Hedef ${e.number} çalıştırılamadı: ${e.reason}`,
       lesson:e => `Sonraki işler için ders yazıldı: ${e.text}`,
       uncommitted:e => `Projede commit'lenmemiş ${e.files} dosya var, onlara dokunulmuyor. İş son commit'ten başlıyor`,
       overlap:e => `Bu dosyalar senin klasöründe de değişmiş, birleştirirken çakışabilir: ${e.files.join(', ')}`,
@@ -156,6 +170,7 @@ const turkishMessages = [
   ['Manager call budget exhausted before review', 'İnceleme için yönetici çağrısı kalmadı'],
   ['Manager call budget exhausted', 'Yönetici çağrısı sınırı doldu'],
   ['Manager call failed: ', 'Yönetici çalışamadı: '],
+  ['No worker could run', 'Hiçbir işçi çalışamadı'],
   ['Final check failed: ', 'Son kontrol geçmedi: '],
   [' fails on the final commit', ' son halde geçmiyor']
 ]
@@ -167,7 +182,7 @@ export function readLanguage(local) {
   catch { return 'en' }
 }
 
-function state(report) {
+export function reportState(report) {
   if (report.stop) return report.stop.kind
   if (report.tasks.every(task => task.status === 'done')) return 'success'
   return report.result === 'prepared' ? 'prepared' : 'pending'
@@ -180,7 +195,7 @@ export function isQueueReport(report) {
 export function summarize(report, rows = [], language = 'en') {
   const t = texts(language)
   const number = value => value.toLocaleString(t.locale)
-  const kind = state(report)
+  const kind = reportState(report)
   const done = report.tasks.filter(task => task.status === 'done')
   const lines = [`${t.kind[kind] ?? kind}: ${t.title(done.length, report.tasks.length, report.project)}`, '']
   const aside = new Set()
@@ -250,6 +265,29 @@ export function lessonsText(report, language = 'en') {
     ...report.lessons.map(item => `  ${String(item.number).padStart(2)}. ${item.text}  (${item.date}${item.times > 1 ? `, ${item.times}x` : ''})`), '', t.forget].join('\n')
 }
 
+export function listText(report, language = 'en') {
+  const t = texts(language), lines = []
+  if (report.added) lines.push(t.list.added(report.added))
+  if (report.removed) lines.push(t.list.removed(report.removed))
+  if (lines.length) lines.push(...(report.dryRun ? [t.list.preview] : []), '')
+  if (!report.items.length) return [...lines, t.list.empty].join('\n')
+  for (const item of report.items) {
+    const state = t.list.state[item.state] ?? t.kind[item.state] ?? item.state
+    lines.push(`  ${String(item.number).padStart(2)}. ${state}: ${item.goal}  (${item.project})`)
+    if (item.error) lines.push(`      ${t.message(item.error)}`)
+    if (item.id && item.state !== 'pending') lines.push(`      ${t.list.look(item.id)}`)
+  }
+  lines.push('')
+  if (report.stopped) lines.push(t.list.stopped(t.message(report.stopped)))
+  if (report.items.some(item => ['waiting', 'pending', 'interrupted', 'retry', 'scheduling', 'final-check'].includes(item.state))) lines.push(t.list.run)
+  return lines.join('\n').trimEnd()
+}
+
+export function listNotice(report, language = 'en') {
+  const t = texts(language), [title, text] = t.list.notice(report.done, report.attention)
+  return report.stopped ? [t.list.noticeStopped, t.message(report.stopped)] : [title, text]
+}
+
 export function summaryFor(report, local) {
   let rows = []
   try { rows = readFileSync(join(local, 'history.jsonl'), 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)) }
@@ -264,5 +302,5 @@ export function progressLine(event, language = 'en') {
   return t.progress[event.phase]?.(shown) ?? null
 }
 export const languageKeys = Object.fromEntries(Object.entries(languages).map(([name, t]) =>
-  [name, ['kind', 'label', 'steps', 'cause', 'lessons', 'progress', 'clean'].flatMap(group => Object.keys(t[group]))
-    .concat(Object.keys(t.clean.result), Object.keys(t.clean.reason)).concat(Object.keys(t)).sort()]))
+  [name, ['kind', 'label', 'steps', 'cause', 'lessons', 'list', 'progress', 'clean'].flatMap(group => Object.keys(t[group]))
+    .concat(Object.keys(t.list.state), Object.keys(t.clean.result), Object.keys(t.clean.reason)).concat(Object.keys(t)).sort()]))

@@ -120,6 +120,24 @@ The manager is called read-only and returns JSON only. It receives the pre-colle
 - **Set aside.** When a task stops for a reason of its own (rejected or failed twice, incomplete, blocked by automatic review) and other tasks are done or can still run, its edits are copied to `local/blocked/<queue-id>/<task>` (`files`, plus `changes.patch` for tracked files) and the worktree returns to the last commit. Independent tasks go on, and tasks that depend on it are skipped. The queue ends as `partial` with a nonzero exit. Otherwise the queue is `blocked` and the edits stay in the worktree. Timeouts, unexpected Git changes and failed manager calls always stop the whole queue.
 - **Budget.** Each manager launch counts as 8 Codex units in the 40-attempt window and against `--max-manager-calls` (default max tasks + 4, at most 40). A task with files does not start unless one review call remains.
 
+### Work list
+
+A list of goals that run one after another, for example overnight:
+
+```powershell
+node $cli list add 'Add a regression test for the time rules' --execute
+node $cli list add 'Show the day number in the HUD' --project NAME --execute
+node $cli list                    # what waits, what is done, what needs you
+node $cli list run --execute
+node $cli list remove 2 --execute # leaves the queue, branch and worktree of that goal
+```
+
+Each goal runs as `manage '<goal>' --execute` with the default budgets, so it plans, works and reviews like any other queue and costs the same. **Each starts from the project's last commit on a branch of its own.** A goal cannot build on an earlier one of the same list until you have merged that one, and two goals that change the same files may conflict when you merge. Put dependent steps into one goal.
+
+A goal that is blocked, needs an approval or could not be planned is left for you and the next one starts. When no model can work (limits, sign-in), the list stops. Run it again later: finished goals are skipped, interrupted ones continue in their queue, and waiting ones start. `list` reads the state from the queues, so it also shows what you resumed yourself. The list holds up to 20 goals in `local/list.json`.
+
+A desktop notice appears when the run ends. It stays on this computer and holds only counts or the reason for a stop. Set `"notify": false` in `local/config.json` to turn it off.
+
 ## Offline monitoring
 
 These commands return JSON, reject execution flags, leave queues and locks intact and never run an AI model or Godot. `quota` and `workers` ask the CLIs of providers set to `"auto"` for their weekly limit; the others are fully offline.

@@ -11,8 +11,10 @@ import { health, quota, readConfig, diagnose } from './monitor.mjs'
 import { clean } from './clean.mjs'
 import { history } from './history.mjs'
 import { lessonsCommand } from './lessons.mjs'
+import { listCommand } from './worklist.mjs'
+import { notify } from './notify.mjs'
 import { describeProjects, directProject, loadProjects, selectProject, toolsFor } from './project.mjs'
-import { cleanText, isQueueReport, lessonsText, progressLine, readLanguage, summaryFor } from './summary.mjs'
+import { cleanText, isQueueReport, lessonsText, listNotice, listText, progressLine, readLanguage, summaryFor } from './summary.mjs'
 
 const home = join(import.meta.dirname, 'local')
 let held = null   // the lock this process holds
@@ -63,8 +65,8 @@ export async function main(argv, cwd, execute = run, env = process.env, adapters
   const goal = ['goal','submit','resume','manage'].includes(action)
   const control = ['pause-worker','enable-worker'].includes(action)
   if (control) check(['claude','codex'].includes(arg) && Object.keys(values).every(k=>k==='execute'))
-  check(positionals.length <= 2 && (goal || control || ['clean','lessons'].includes(action) || ['task','gut','visual','import'].includes(action)))
-  if (['clean','lessons'].includes(action)) check(Object.keys(values).every(key => ['execute','project'].includes(key)))
+  check(positionals.length <= (action === 'list' ? 3 : 2) && (goal || control || ['clean','lessons','list'].includes(action) || ['task','gut','visual','import'].includes(action)))
+  if (['clean','lessons','list'].includes(action)) check(Object.keys(values).every(key => ['execute','project'].includes(key)))
   const aiPreview = action === 'task'
   check(goal || (!values.prepare && values['approve-task'] === undefined &&
     values['max-tasks'] === undefined && values['max-attempts'] === undefined &&
@@ -97,6 +99,13 @@ export async function main(argv, cwd, execute = run, env = process.env, adapters
     if (action === 'clean') return clean({local, id:arg, execute:values.execute === true, gitRun:adapters.gitRun ?? gitCommand,
       projects:registry && !values.project ? registry.projects : [project]})
     if (action === 'lessons') return lessonsCommand({local, project:project.name, arg, execute:values.execute === true})
+    if (action === 'list') {
+      const {progress, notify:show = notify, ...rest} = adapters
+      return await listCommand({local, args:positionals.slice(1), project, execute:values.execute === true, progress,
+        goalRun:(action, arg, name, values, progress) => goalCommand({action, arg, values, project:findProject(name), findProject, local, execute, env, ...rest,
+          ...(progress ? {progress} : {})}),
+        notice:async report => { if (readConfig(local).notify !== false) await show(...listNotice(report, readLanguage(local))) }})
+    }
     if (goal) return await goalCommand({action, arg, values:options, project, findProject, local, execute, env, ...adapters})
     if (aiPreview) {
       const config = JSON.parse(readFileSync(join(local,'config.json'),'utf8').replace(/^\uFEFF/,''))
@@ -139,6 +148,7 @@ if (import.meta.main) {
     if (report.action === 'summary') console.log(argv.length === process.argv.length - 2 ? report.text : JSON.stringify(report,null,2))
     else if (readable && report.action === 'clean') console.log(cleanText(report, language))
     else if (readable && report.action === 'lessons') console.log(lessonsText(report, language))
+    else if (readable && report.action === 'list') console.log(listText(report, language))
     else if (readable && isQueueReport(report)) console.log('\n' + summaryFor(report, home))
     else console.log(JSON.stringify(report,null,2))
     if (report.result && !['success','preview','prepared'].includes(report.result)) process.exitCode = 1

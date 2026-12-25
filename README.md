@@ -82,6 +82,7 @@ It ends with a short summary: what is done, what was set aside, the tokens used 
 | `diagnose <queue-id>` | Explain why a queue stopped and what to inspect. |
 | `health` | Check the project, tools and settings. |
 | `quota`, `workers`, `history` | Show estimated use, worker status and past results. |
+| `list` | Show the work list. `list add '<goal>' --execute` adds a goal, `list run --execute` runs them one after another and shows a desktop notice at the end. |
 | `clean` | List old job branches and worktrees that can go. Add `--execute` to remove them. |
 | `lessons` | List what earlier jobs in the project taught. `lessons <number> --execute` forgets one. |
 | `gut <test> --execute` | Run one GUT test script without AI. |

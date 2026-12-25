@@ -15,6 +15,8 @@ import { validatePlan, allowedPath, plannerPrompt } from './goal-plan.mjs'
 import { sanitize } from './sanitize.mjs'
 import { stopCause } from './monitor.mjs'
 import { addLesson, lessonsFor } from './lessons.mjs'
+import { listNotice, listText } from './summary.mjs'
+import { noticeCommand } from './notify.mjs'
 import { readManagerPlan, readReview } from './manager.mjs'
 import { scanGodotOutput, stopChildren, validation, watchChildren, run, worker, weeklyRemaining, readCodexWeekly, claudeWeekly, readClaudeWeekly } from './process.mjs'
 import { gitCommand, createWorktree, setAside } from './worktree.mjs'
@@ -1402,6 +1404,76 @@ test('the lesson list stays short, unique and free of private text',t=>{
   writeFileSync(join(local,'lessons.json'),'{broken')
   assert.deepEqual([lessonsFor(local,'x'),addLesson(local,'x','A later lesson text')],[[],false])
   assert.equal(readFileSync(join(local,'lessons.json'),'utf8'),'{broken')
+})
+
+// Goals of a work list; `outcome` maps a goal to accept, reject, manual or broken (the manager cannot run).
+function listFixture(t) {
+  const f = managedFixture(t), notices = [], planned = [], outcome = {}
+  const execute = async (dir,command,seconds,prompt,detail)=>{
+    const goal = isManager(prompt) && Object.keys(outcome).find(goal=>prompt.includes(JSON.stringify(goal)))
+    if (goal) {
+      planned.push(goal)
+      if (outcome[goal] === 'broken') { detail.stderr = 'Error: usage limit reached'; detail.exitCode = 1; return 'failed' }
+      if (outcome[goal] === 'manual') { Object.assign(detail,{exitCode:0,stdout:'{"status":"manual","reason":"unsupported-scope"}'}); return 'success' }
+      f.current = outcome[goal]
+    }
+    return team({plan:{tasks:[doc]},review:()=>f.current === 'reject' ? reject : accept})(dir,command,seconds,prompt,detail)
+  }
+  const list = (...args)=>f.call(['list',...args],execute,{},{notify:(...notice)=>notices.push(notice)})
+  const add = async (goal,result)=>{ outcome[goal] = result; return list('add',goal,'--execute') }
+  return {...f,list,add,outcome,planned,notices}
+}
+const goalText = n=>`Correct the project documentation, part ${n}`
+
+test('the work list runs goals in turn and leaves the ones that need a person',async t=>{
+  const {list,add,planned,notices,base,git} = listFixture(t)
+  await add(goalText(1),'accept'); await add(goalText(2),'manual'); await add(goalText(3),'accept')
+  const {items,...done} = await list('run','--execute')
+  assert.deepEqual([done.result,done.done,done.attention],['attention',2,1])
+  assert.deepEqual(items.map(i=>i.state),['success','failed','success'])
+  assert.match(items[1].error,/manual handling/)
+  assert.deepEqual(notices,[['2 goals finished','1 needs your attention']])
+  for (const {id} of [items[0],items[2]]) assert.equal(git(['rev-parse',`ai-goal/${id}~1`]).trim(),base)
+  assert.equal((await list('run','--execute')).result,'success')
+  assert.deepEqual([planned.length,notices.length],[3,1])   // nothing was left to run
+})
+
+test('the work list stops when no model can run and continues from its place',async t=>{
+  const {list,add,outcome,notices} = listFixture(t)
+  await add(goalText(1),'accept'); await add(goalText(2),'broken'); await add(goalText(3),'accept')
+  const stopped = await list('run','--execute')
+  assert.equal(stopped.result,'stopped')
+  assert.match(stopped.stopped,/Manager call failed/)
+  assert.deepEqual(stopped.items.map(i=>i.state),['success','waiting','waiting'])
+  assert.equal(notices[0][0],'The work list stopped')
+  outcome[goalText(2)] = 'accept'
+  const {items,done} = await list('run','--execute')
+  assert.deepEqual([done,...items.map(i=>i.state)],[2,'success','success','success'])
+  assert.equal(items[0].id,stopped.items[0].id)
+})
+
+test('the work list saves nothing without --execute and refuses what a goal may not do',async t=>{
+  const {list,add,local} = listFixture(t)
+  assert.equal((await list('add',goalText(1))).items.length,1)
+  assert.equal(existsSync(join(local,'list.json')),false)
+  await assert.rejects(list('add','Publish a build','--execute'),/manual/)
+  await add(goalText(1),'accept'); await add(goalText(2),'accept')
+  await assert.rejects(list('--execute'),/list run/)
+  await assert.rejects(list('remove','3','--execute'),/No goal/)
+  assert.equal((await list('run')).items[0].state,'waiting')
+  await list('remove','1','--execute')
+  const shown = await list()
+  assert.deepEqual(shown.items.map(i=>i.goal),[goalText(2)])
+  assert.match(listText(shown),/1\. WAITING: Correct .*\n\nRun the waiting goals/)
+  assert.match(listText(shown,'tr'),/1\. SIRADA: /)
+  assert.deepEqual(listNotice({done:2,attention:0},'tr'),['2 hedef bitti','Hazır olduğunda dalları inceleyebilirsin'])
+})
+
+test('a notice never puts its text into a command',()=>{
+  for (const platform of ['win32','darwin','linux']) {
+    const [command,args] = noticeCommand(platform,{SystemRoot:'C:/Windows'})
+    assert.ok(command && args.join(' ').includes('NOTICE_TITLE') && args.join(' ').includes('NOTICE_TEXT'))
+  }
 })
 
 test('missing or unreadable checks never cost a plan or a review',()=>{

@@ -1,5 +1,6 @@
 {
   "language": "en",
+  "notify": true,
   "timeoutSeconds": 900,
   "godot": null,
   "claude": {
