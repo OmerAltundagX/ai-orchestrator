@@ -258,9 +258,9 @@ export async function verifyImport(cwd, result, execute, fresh, save, tools = {}
 }
 
 const gutErrorText = /SCRIPT ERROR|Parse Error|Failed to load|Could not (?:load|find)|\[GUT ERROR\]|Invalid (?:call|access)|^ERROR:/im
-// Godot's shutdown leak report. It is printed after GUT's summary, belongs to no test and is the
-// only line tolerated there; every other marker, before or after the summary, still blocks.
-const exitLeak = /^ERROR: \d+ resources? still in use at exit \(run with --verbose for details\)\.$/
+// Godot's shutdown leak reports. They are printed after GUT's summary, belong to no test and are the
+// only lines tolerated there; every other marker, before or after the summary, still blocks.
+const exitLeak = /^ERROR: (?:\d+ resources? still in use at exit \(run with --verbose for details\)|\d+ RID allocations of type '\w+' were leaked at exit)\.$/
 
 export function gutOutputErrors(out, stderr = '') {
   const at = out.lastIndexOf('= Run Summary')

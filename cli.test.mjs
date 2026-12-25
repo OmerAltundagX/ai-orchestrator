@@ -1819,6 +1819,10 @@ test('only the exit leak report after the GUT summary is tolerated',()=>{
   ]) assert.equal(gutOutputErrors(out).failed,true,out)
   assert.equal(gutOutputErrors(gutRun,leak).failed,true,'stderr is never filtered')
   assert.deepEqual(gutOutputErrors(gutRun),{failed:false,exitLeaks:0})
+  const rid = "ERROR: 2 RID allocations of type 'P11GodotArea2D' were leaked at exit.\n"
+  assert.deepEqual(gutOutputErrors(gutRun+rid+leak+'\n'),{failed:false,exitLeaks:2})
+  for (const bad of [rid+gutRun,gutRun+rid.trim()+' extra\n',gutRun+rid.replace('leaked','lost')])
+    assert.equal(gutOutputErrors(bad).failed,true)
 })
 
 test('an exit leak report no longer blocks a passing targeted GUT run',async t=>{
