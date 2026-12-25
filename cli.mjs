@@ -2,11 +2,11 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, appendFileSync, rmdirSy
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { parseArgs } from 'node:util'
-import { check, selection } from './plan.mjs'
-import { run, validation } from './process.mjs'
+import { check, readLimits, selection } from './plan.mjs'
+import { readWeeklyLimit, run, validation } from './process.mjs'
 import { goalCommand } from './goal.mjs'
 import { gitCommand } from './worktree.mjs'
-import { health, quota, diagnose } from './monitor.mjs'
+import { health, quota, readConfig, diagnose } from './monitor.mjs'
 import { history } from './history.mjs'
 import { describeProjects, directProject, loadProjects, selectProject, toolsFor } from './project.mjs'
 import { isQueueReport, progressLine, readLanguage, summaryFor } from './summary.mjs'
@@ -35,13 +35,16 @@ export async function main(argv, cwd, execute = run, env = process.env, adapters
     check(!Object.keys(options).length && positionals.length === (['diagnose','summary'].includes(action) ? 2 : 1) &&
       (values.project === undefined || ['health','diagnose','summary'].includes(action)))
     if (action === 'health') return health(project, local, env, adapters)
-    if (action === 'quota') return quota(local, env)
+    // Reads the limits of providers set to "auto" from their CLIs. No model runs.
+    const limits = ['quota','workers'].includes(action)
+      ? await readLimits(readConfig(local), adapters.readWeekly ?? readWeeklyLimit) : {}
+    if (action === 'quota') return quota(local, env, limits)
     if (action === 'history') return history(project,local,findProject)
     if (action === 'workers') {
-      const {providers,routes} = quota(local,env)
+      const {providers,routes} = quota(local,env,limits)
       const {tasks,runs,performance,skipped} = await history(project,local,findProject)
       return {action,dryRun:true,providers,routes,performance,skipped,
-        note:'Routes are previews. Attempts are recorded before launch. Worker exit, structured reply and final task status are separate. Subscription usage is not measured.',
+        note:'Routes are previews. Attempts are recorded before launch. Worker exit, structured reply and final task status are separate. remainingPercent is the weekly limit left when its source is live.',
         outstanding:tasks.filter(t=>t.status !== 'done'),recent:runs.slice(0,10)}
     }
     const report = await goalCommand({action:'resume', arg, values:options, project, findProject, local, execute, env})

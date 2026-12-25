@@ -96,9 +96,10 @@ const claudeSystem = readOnly => readOnly
 // The prompts already carry the project rules, and the notes are not meant for workers.
 const claudeEnv = {CLAUDE_CODE_DISABLE_CLAUDE_MDS:'1', CLAUDE_CODE_DISABLE_AUTO_MEMORY:'1'}
 
+const claudeCli = win ? join(env.USERPROFILE ?? '','.local','bin','claude.exe') : 'claude'
+
 export function worker({provider, model, readOnly = false}) {
-  if (provider === 'claude') return [
-    win ? join(env.USERPROFILE,'.local','bin','claude.exe') : 'claude',
+  if (provider === 'claude') return [claudeCli,
     ['-p','--model',model,'--permission-mode',readOnly ? 'default' : 'acceptEdits','--no-session-persistence',
       '--output-format','json','--system-prompt',claudeSystem(readOnly),
       '--strict-mcp-config','--disable-slash-commands','--setting-sources','project,local',
@@ -232,6 +233,24 @@ export function readCodexWeekly(seconds = 20, command = codexCli(['app-server'])
     send({id:1, method:'initialize', params:{clientInfo:{name:'ai-orchestrator', version:'1.0.0'}}})
   })
 }
+
+// Percent of the Claude weekly limit that is left, from the reply to /usage. The CLI has no
+// structured field for it, so anything but the expected line counts as unreadable.
+export function claudeWeekly(stdout) {
+  let reply
+  try { reply = JSON.parse(stdout) } catch { return null }
+  const used = /^Current week \(all models\): (\d{1,3}(?:\.\d+)?)% used/m.exec(typeof reply?.result === 'string' ? reply.result : '')
+  return used && reply.is_error === false ? Math.max(0, 100 - Number(used[1])) : null
+}
+
+// /usage is answered by the CLI itself: no model runs and no quota is used.
+export async function readClaudeWeekly(seconds = 20, command = [claudeCli, ['-p','--no-session-persistence','--output-format','json',
+  '--max-turns','1','--tools','','--strict-mcp-config','--setting-sources','project'], claudeEnv]) {
+  const detail = {capture:65536}
+  return await run(import.meta.dirname, command, seconds, '/usage', detail) === 'success' ? claudeWeekly(detail.stdout) : null
+}
+
+export const readWeeklyLimit = provider => provider === 'claude' ? readClaudeWeekly() : readCodexWeekly()
 
 // `detail` optionally requests bounded capture or a complete scan of both Godot import streams.
 export function run(cwd, [exe,args,extra], seconds, input, detail = {}) {

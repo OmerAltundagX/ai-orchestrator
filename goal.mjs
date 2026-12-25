@@ -1,7 +1,7 @@
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { createHash, randomUUID } from 'node:crypto'
 import { join } from 'node:path'
-import { check, selection, requireManual, routeTask, managerModels } from './plan.mjs'
+import { applyLimits, check, selection, readLimits, requireManual, routeTask, managerModels } from './plan.mjs'
 import { askManager, recordUsage, managerBudget, managerPlanPrompt, managerReviewPrompt,
   readManagerPlan, readReview, reviewEvidence, validateManaged } from './manager.mjs'
 import { collectContext, secretText } from './context.mjs'
@@ -10,7 +10,7 @@ import { reviewChanges } from './review.mjs'
 import { plannerPrompt, taskId, validatePlan } from './goal-plan.mjs'
 import { parseReply, sanitize } from './sanitize.mjs'
 import { runAi } from './usage.mjs'
-import { readCodexWeekly, validation, worker } from './process.mjs'
+import { readWeeklyLimit, validation, worker } from './process.mjs'
 import { toolsFor } from './project.mjs'
 import { checkpoint, createWorktree, scriptUid, setAside, gitCommand, gitStatus, inspectEdits, objectId,
   safeFile, verifyAiSettings, verifyRepository, worktreePath } from './worktree.mjs'
@@ -343,7 +343,7 @@ async function validateTask(cwd, task, queue, result, execute, gitRun, save, too
 
 // `project` is the selected project (project.mjs); `findProject` resolves a saved queue's project.
 export async function goalCommand({action, arg, values, project, findProject = () => project, local, execute, env,
-  gitRun = gitCommand, readWeekly = readCodexWeekly, progress = event => console.error(JSON.stringify(event))}) {
+  gitRun = gitCommand, readWeekly = readWeeklyLimit, progress = event => console.error(JSON.stringify(event))}) {
   let root = project.root
   check(values.tier === undefined && !values.approve, 'Use --approve-task ID on an executing resume')
   const direct = action === 'submit'
@@ -383,6 +383,16 @@ export async function goalCommand({action, arg, values, project, findProject = (
       'Queue has an interrupted or blocked attempt. Review worktree manually.')
   }
   const settings = {config:readJson(join(local, 'config.json')), log:join(local, 'history.jsonl'), env, down:new Set(), readWeekly}
+  // Current weekly limits for the providers set to "auto". Previews stay offline.
+  const configured = settings.config
+  let limits = {}
+  const refreshLimits = async () => {
+    const latest = await readLimits(configured, readWeekly)
+    if (JSON.stringify(latest) !== JSON.stringify(limits)) progress({phase:'limits', limits:latest})
+    limits = latest
+    settings.config = applyLimits(configured, limits)
+  }
+  let fresh = false
   if (creating) {
     const maxTasks = budget(values['max-tasks'], 6, 16)
     const maxAttempts = budget(values['max-attempts'], 8, 32)
@@ -406,6 +416,7 @@ export async function goalCommand({action, arg, values, project, findProject = (
     verifyRepository(gitRun, root, null, base)
     let managed
     let tasks = submitted
+    if (!direct) { await refreshLimits(); fresh = true }
     if (managing) {
       managed = {calls:0, maxCalls, routes:{}, approvals:{}}
       const spend = () => { check(managed.calls < managed.maxCalls, 'Manager call budget exhausted'); managed.calls++ }
@@ -413,7 +424,7 @@ export async function goalCommand({action, arg, values, project, findProject = (
       const context = collectContext(arg, trackedFiles(gitRun, root), root)
       progress({phase:'context', files:context.files.map(file => file.path), bytes:context.totalBytes, skipped:context.skipped})
       const reply = await askManager({settings, execute, cwd:root, purpose:'plan', id, progress, spend,
-        prompt:managerPlanPrompt(arg, maxTasks, context, {root, log:settings.log})})
+        prompt:managerPlanPrompt(arg, maxTasks, context, {root, log:settings.log, config:settings.config})})
       let decided
       try { decided = readManagerPlan(reply.reply, maxTasks, arg, project) }
       catch (error) { throw Error(error.message + (reply.reply === undefined ? '. Response: ' + reply.sample : '')) }
@@ -461,6 +472,9 @@ export async function goalCommand({action, arg, values, project, findProject = (
         queue.stop = {kind:'budget', task:task.id, message:'Manager call budget exhausted before review'}
         break
       }
+      // Every task shifts the limits, and other sessions use them too.
+      if (!fresh) await refreshLimits()
+      fresh = false
       try { info = routeTask(task, {...settings, down:[...down]}, queue.managed?.routes[task.id]) }
       catch (error) {
         queue.stop = {kind:'scheduling', task:task.id,

@@ -91,7 +91,7 @@ Run each as `node cli.mjs <command>`. Add `--project NAME` to `manage`, `health`
 - Task, worker and manager budgets cap every run. Change them with `--max-tasks`, `--max-attempts` and `--max-manager-calls`.
 - Workers cannot edit `addons`, `assets`, `project.godot` or agent instructions. Deleting, publishing, installing and merging stay manual.
 - The manager can approve high-risk tasks. Any it does not approve wait for you.
-- `quota` shows the real token counts of past calls. It does not show how much of your subscription limit is left. Only the ChatGPT weekly limit is read, and only for `minWeeklyPercent`.
+- `quota` shows the real token counts of past calls. With `"remainingPercent": "auto"` it also shows how much of each weekly limit is left, and work is shared out accordingly.
 - Task text and file excerpts are sent to the AI providers. Files that look like they hold secrets are left out, but keep secrets out of goals and tracked files.
 
 ## More

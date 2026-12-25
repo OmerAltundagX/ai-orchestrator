@@ -1,7 +1,7 @@
 ﻿import { existsSync, readFileSync, statSync } from 'node:fs'
 import { toolsFor } from './project.mjs'
 import { join } from 'node:path'
-import { check, plan, recentAttempts, billingEnv, workerConfig, managerModels } from './plan.mjs'
+import { applyLimits, check, plan, recentAttempts, remainingOf, billingEnv, workerConfig, managerModels } from './plan.mjs'
 import { bashPath, godotPath, worker } from './process.mjs'
 import { usesLfs } from './worktree.mjs'
 import { measured } from './usage.mjs'
@@ -10,15 +10,19 @@ import { gitCommand, gitStatus, verifyAiSettings } from './worktree.mjs'
 const providers = ['claude','codex']
 const tiers = ['economic','standard','powerful']
 
-export function quota(local, env) {
-  const config = JSON.parse(readFileSync(join(local,'config.json'),'utf8').replace(/^\uFEFF/,''))
+export function readConfig(local) {
+  return JSON.parse(readFileSync(join(local,'config.json'),'utf8').replace(/^\uFEFF/,''))
+}
+
+// `limits` holds current readings for providers set to "auto" (readLimits); without it they are unknown.
+export function quota(local, env, limits = {}) {
+  const configured = readConfig(local)
+  const config = applyLimits(configured, limits)
   const attempts = recentAttempts(join(local,'history.jsonl'))
   const effective = workerConfig(config,local)
   const rows = providers.map(provider=>{
     const account = config[provider]
-    const remaining = account.remainingPercent
-    check(remaining === null || (Number.isFinite(remaining) && remaining >= 0 && remaining <= 100),
-      'Invalid manual quota snapshot')
+    const remaining = remainingOf(account)
     const blockers = []
     if (effective[provider] !== account) blockers.push('worker-paused')
     if (account.subscriptionVerified !== true) blockers.push('subscription-unverified')
@@ -28,7 +32,8 @@ export function quota(local, env) {
     const enabled = tiers.filter(t=>account[t] != null)
     if (!enabled.length) blockers.push('no-worker-tier')
     const used = attempts.filter(row=>row.provider === provider)
-    return {provider,manualRemainingPercent:remaining, blockers, configuredTiers:enabled,
+    return {provider,remainingPercent:remaining,
+      remainingSource:configured[provider].remainingPercent === 'auto' ? 'live' : 'manual', blockers, configuredTiers:enabled,
       workerAttempts:used.filter(row=>row.action === 'task').length,
       planners:used.filter(row=>row.action === 'planner').length,
       managers:used.filter(row=>row.action === 'manager').length,
@@ -48,7 +53,7 @@ export function quota(local, env) {
   try { log = readFileSync(join(local,'history.jsonl'),'utf8').split('\n').filter(Boolean).map(line=>JSON.parse(line)) }
   catch (error) { if (error.code !== 'ENOENT') throw error }
   return {action:'quota',dryRun:true,window:40,attempts:attempts.length,providers:rows,routes,manager,tokens:measured(log),
-    note:'Manual snapshots only. Null means unknown. Units estimate CLI workload; tokens are averages per call reported by the CLIs (input includes cached). Both exclude interactive Codex manager usage.'}
+    note:'remainingPercent is the weekly limit left (live) or a manual snapshot. Null means unknown. Units estimate CLI workload; tokens are averages per call reported by the CLIs (input includes cached). Both exclude interactive Codex manager usage.'}
 }
 
 export function health(project, local, env, {gitRun=gitCommand, isFile=path=>statSync(path).isFile()}={}) {

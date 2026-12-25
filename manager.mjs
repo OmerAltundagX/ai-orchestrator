@@ -1,6 +1,6 @@
 import { appendFileSync, lstatSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { check, managerModels, providerUnits, recentAttempts } from './plan.mjs'
+import { check, managerModels, providerUnits, recentAttempts, remainingOf } from './plan.mjs'
 import { plannerPrompt, taskId, validatePlan } from './goal-plan.mjs'
 import { secretText } from './context.mjs'
 import { failureReason } from './failure.mjs'
@@ -53,7 +53,7 @@ export async function askManager({settings, execute, cwd, prompt, purpose, id, p
     const claudeFirst = [...models].sort((a, b) => (a.provider === 'codex') - (b.provider === 'codex'))
     // Read again before each call until the limit is low, because a long run can cross it.
     if (!settings.codexLow) {
-      const remaining = await settings.readWeekly()
+      const remaining = await settings.readWeekly('codex')
       settings.codexLow = remaining !== null && remaining < minimum
       if (settings.codexLow) progress({phase:'manager-low', remaining, minimum, model:claudeFirst[0].model})
       else if (remaining === null) progress({phase:'manager-limit-unknown', model:models[0].model})
@@ -99,7 +99,10 @@ export function projectRules(root) {
   return rules
 }
 
-export function managerPlanPrompt(goal, limit, context, {root, log}) {
+export function managerPlanPrompt(goal, limit, context, {root, log, config}) {
+  const left = Object.fromEntries(providers.map(provider => [provider, config ? remainingOf(config[provider]) : null]))
+  const share = Object.values(left).includes(null) ? 'Keep providers roughly 50/50 over time.'
+    : `Share the work in proportion to the weekly limit that is left: claude ${left.claude}%, codex ${left.codex}%.`
   const units = providerUnits(recentAttempts(log))
   return `You are the MANAGER of an AI team that develops a Godot 4 project. You are not a worker.
 You plan, choose a worker model for each task, approve high-risk tasks and later review diffs.
@@ -115,7 +118,7 @@ Besides "tasks", return "routes" and "approvals" in the same JSON object:
 Routing: start from economic. It fits docs, text, single-file fixes, focused tests and a small function with its test.
 Use standard for normal features and powerful only for genuine complexity. Any tier above economic needs "reason":
 one sentence naming what in this task a cheaper model would likely get wrong. High risk alone is not a reason.
-Without one, the orchestrator uses its own estimate. Omit "reason" for economic. Keep providers roughly 50/50 over time. Current rolling
+Without one, the orchestrator uses its own estimate. Omit "reason" for economic. ${share} Current rolling
 estimated units: claude ${units.claude}, codex ${units.codex}. The orchestrator may cap or change a route.
 
 Approvals: tasks touching autoload, scenes, saves, settings, controls, translations or broad behaviour are high risk.

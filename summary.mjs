@@ -6,6 +6,9 @@ import { join } from 'node:path'
 const plural = (count, word) => `${count} ${word}${count === 1 ? '' : 's'}`
 const resume = id => `node cli.mjs resume ${id} --execute`
 
+const limitList = (limits, show) => Object.entries(limits)
+  .map(([provider, left]) => `${{claude:'Claude', codex:'ChatGPT'}[provider]} ${show(left)}`).join(', ')
+
 const languages = {
   en: {
     locale:'en-US',
@@ -37,6 +40,7 @@ const languages = {
       planning:e => `Planning with ${e.model}`,
       manager:e => `${e.purpose === 'plan' ? 'Planning' : 'Reviewing'} with ${e.model}`,
       'manager-failed':e => `${e.model} could not run (${e.reason})`,
+      limits:e => `Weekly limit left: ${limitList(e.limits, left => left === null ? 'unknown' : `${left}%`)}`,
       'manager-low':e => `ChatGPT weekly limit: ${e.remaining}% left, below ${e.minimum}%. ${e.model} is the manager now`,
       'manager-limit-unknown':e => `The ChatGPT weekly limit could not be read, continuing with ${e.model}`,
       planned:e => `Planned ${plural(e.tasks, 'task')}, queue ${e.id}`,
@@ -78,6 +82,7 @@ const languages = {
       planning:e => `Planlanıyor (${e.model})`,
       manager:e => `${e.purpose === 'plan' ? 'Planlanıyor' : 'İnceleniyor'} (${e.model})`,
       'manager-failed':e => `${e.model} çalışamadı (${e.reason})`,
+      limits:e => `Kalan haftalık limit: ${limitList(e.limits, left => left === null ? 'okunamadı' : `%${left}`)}`,
       'manager-low':e => `ChatGPT haftalık limitinin %${e.remaining} kadarı kaldı (sınır %${e.minimum}). Yönetici artık ${e.model}`,
       'manager-limit-unknown':e => `ChatGPT haftalık limiti okunamadı, ${e.model} ile devam ediliyor`,
       planned:e => `${e.tasks} görev planlandı, iş kimliği: ${e.id}`,

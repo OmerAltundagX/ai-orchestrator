@@ -13,7 +13,7 @@ import { collectContext, contextBlock, contextPathOk, limits, goalTerms } from '
 import { failureReason } from './failure.mjs'
 import { validatePlan, allowedPath } from './goal-plan.mjs'
 import { sanitize } from './sanitize.mjs'
-import { scanGodotOutput, validation, run, worker, weeklyRemaining, readCodexWeekly } from './process.mjs'
+import { scanGodotOutput, validation, run, worker, weeklyRemaining, readCodexWeekly, claudeWeekly, readClaudeWeekly } from './process.mjs'
 import { gitCommand, createWorktree, setAside } from './worktree.mjs'
 
 const entry = {subscriptionVerified:true,paidOverageEnabled:false,available:['mock','luna','sol'],
@@ -651,7 +651,7 @@ test('quota distinguishes snapshots, paused providers and rolling estimates',asy
   assert.equal(report.attempts,40)
   assert.equal(report.providers[0].estimatedUnits,0)
   assert.deepEqual(report.providers[0].blockers,['paused'])
-  assert.equal(report.providers[1].manualRemainingPercent,null)
+  assert.equal(report.providers[1].remainingPercent,null)
   assert.equal(report.providers[1].planners,40)
   assert.equal(report.routes.standard,'codex')
   const paused = await call(['quota'],assert.fail,{OPENAI_API_KEY:'private-value'})
@@ -1297,6 +1297,77 @@ createInterface({input:process.stdin}).on('line',line => {
   assert.equal(await readCodexWeekly(15,server('error',`say({id:2,error:{message:'not logged in'}})`)),null)
   assert.equal(await readCodexWeekly(1,server('silent','')),null)
   assert.equal(await readCodexWeekly(5,[join(dir,'missing'),[]]),null)
+})
+
+test('work follows the weekly limits that are left',async t=>{
+  const auto = {...managed,claude:{...managed.claude,remainingPercent:'auto'},codex:{...managed.codex,remainingPercent:'auto'}}
+  const start = readings=>{
+    const f = managedFixture(t), prompts = [], reads = []
+    writeFileSync(join(f.local,'config.json'),JSON.stringify(auto))
+    const readWeekly = async provider=>{ reads.push(provider); return readings[provider].length > 1 ? readings[provider].shift() : readings[provider][0] }
+    const fake = team({plan:{tasks:[doc],routes:{docs:{provider:'codex',tier:'economic'}}}})
+    const execute = (dir,command,seconds,prompt,detail)=>{ if (isManager(prompt)) prompts.push(prompt); return fake(dir,command,seconds,prompt,detail) }
+    return {...f,prompts,reads,go:(...args)=>f.call(args,execute,{},{readWeekly})}
+  }
+  // Codex proposed itself, but the planning call already used up its small share.
+  const low = start({claude:[52],codex:[3]})
+  const done = await low.go(...managerGoal,'--execute')
+  assert.equal(done.result,'success',JSON.stringify(done.stop))
+  assert.equal(done.tasks[0].runs[0].provider,'claude')
+  assert.deepEqual(done.tasks[0].runs[0].route.adjusted,['balance'])
+  assert.match(low.prompts[0],/in proportion to the weekly limit that is left: claude 52%, codex 3%/)
+  assert.deepEqual(low.events.filter(e=>e.phase === 'limits'),[{phase:'limits',limits:{claude:52,codex:3}}])
+  // One reading covers planning and the first task; a resumed queue reads again.
+  assert.deepEqual(low.reads,['claude','codex'])
+  const later = start({claude:[52],codex:[60,1]})
+  const saved = await later.go(...managerGoal,'--prepare')
+  assert.equal((await later.go('resume',saved.id,'--execute')).tasks[0].runs[0].provider,'claude')
+  assert.equal(later.reads.length,4)
+  // Unknown limits keep the even split, and an empty limit pauses its provider.
+  const unknown = start({claude:[null],codex:[null]})
+  assert.equal((await unknown.go(...managerGoal,'--execute')).tasks[0].runs[0].provider,'codex')
+  assert.match(unknown.prompts[0],/roughly 50\/50/)
+  const empty = start({claude:[0],codex:[40]})
+  const report = await empty.go('quota')
+  assert.deepEqual(report.providers.map(p=>[p.remainingPercent,p.remainingSource,p.blockers]),[[0,'live',['paused']],[40,'live',[]]])
+  assert.deepEqual(report.routes,{economic:'codex',standard:'codex',powerful:'codex'})
+  // Previews and health stay offline.
+  const offline = start({claude:[1],codex:[1]})
+  await offline.go(...managerGoal)
+  await offline.go('health')
+  assert.deepEqual(offline.reads,[])
+})
+
+test('a provider may run ahead of the other in proportion to its limit',async t=>{
+  const {routeTask} = await import('./plan.mjs')
+  const dir = mkdtempSync(join(tmpdir(),'share-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  const log = join(dir,'history.jsonl')
+  writeFileSync(log,Array.from({length:4},()=>JSON.stringify({action:'task',provider:'claude',estimatedUnits:8})).join('\n')+'\n')
+  const task = {instruction:'Add a regression test assertion',files:['tests/test_time.gd']}
+  const used = (claude,codex)=>routeTask(task,{log,env:{},config:{...config,claude:{...config.claude,remainingPercent:claude},
+    codex:{...config.codex,remainingPercent:codex}}},{provider:'claude',tier:'economic'}).provider
+  // Claude is 32 units ahead: too much for equal limits, right when Codex has almost nothing left.
+  assert.equal(used(50,50),'codex')
+  assert.equal(used(null,null),'codex')
+  assert.equal(used(52,3),'claude')
+  assert.equal(used(3,52),'codex')
+  for (const bad of [-1,101,'50','full']) assert.throws(()=>used(bad,50),/Invalid remainingPercent/)
+})
+
+test('the Claude weekly limit is read from the /usage reply only',async t=>{
+  const reply = (result,extra)=>JSON.stringify({type:'result',is_error:false,result,...extra})
+  const text = 'Current session: 11% used\n\nCurrent week (all models): 48% used · day 7 of 7\nCurrent week (Opus): 90% used'
+  assert.equal(claudeWeekly(reply(text)),52)
+  assert.equal(claudeWeekly(reply('Current week (all models): 100% used')),0)
+  for (const unreadable of ['','text',reply('Unknown command: /usage'),reply(undefined),reply(text,{is_error:true}),reply('Current session: 11% used')])
+    assert.equal(claudeWeekly(unreadable),null)
+  const dir = mkdtempSync(join(tmpdir(),'usage-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  const path = join(dir,'cli.mjs')
+  writeFileSync(path,`let s = ''; process.stdin.on('data',d => s += d).on('end',() => console.log(s === '/usage' ? ${JSON.stringify(reply(text))} : '{}'))`)
+  assert.equal(await readClaudeWeekly(15,[process.execPath,[path]]),52)
+  assert.equal(await readClaudeWeekly(5,[join(dir,'missing'),[]]),null)
 })
 
 test('a worker keeps its edit tools and a read-only Claude has none',()=>{

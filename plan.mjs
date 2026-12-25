@@ -65,6 +65,29 @@ export function recentAttempts(log) {
   return attempts
 }
 
+// remainingPercent is a manual number, null (unknown) or "auto": the share of the weekly limit that
+// is left, read from the provider's own CLI. Until it is read, "auto" counts as unknown.
+export function remainingOf(account) {
+  const remaining = account.remainingPercent === 'auto' ? null : account.remainingPercent
+  check(remaining === null || (Number.isFinite(remaining) && remaining >= 0 && remaining <= 100), 'Invalid remainingPercent')
+  return remaining
+}
+
+// Current readings for the providers set to "auto"; null where the limit could not be read.
+export async function readLimits(config, read) {
+  const auto = providers.filter(provider => config[provider]?.remainingPercent === 'auto')
+  return Object.fromEntries(await Promise.all(auto.map(async provider => [provider, await read(provider)])))
+}
+
+export function applyLimits(config, limits) {
+  const applied = {...config}
+  for (const [provider, remainingPercent] of Object.entries(limits)) applied[provider] = {...config[provider], remainingPercent}
+  return applied
+}
+
+// An unknown limit gets full weight. The floor keeps a nearly empty limit from dividing by zero.
+const weightOf = remaining => remaining === null ? 1 : Math.max(remaining, 0.1) / 100
+
 export function workerConfig(config,local) {
   const effective = {...config}
   for (const provider of providers) {
@@ -100,8 +123,7 @@ export function plan(task, config, history, override, env = process.env, planner
     for (const key of tiers) {
       check(p[key] === null || p.available.includes(p[key]), 'Tier model missing from verified CLI list')
     }
-    const remaining = p.remainingPercent
-    check(remaining === null || (Number.isFinite(remaining) && remaining >= 0 && remaining <= 100))
+    const remaining = remainingOf(p)
     // Fail closed: API keys, cloud-provider routing or paid overage mean this is not the subscription.
     if (billingEnv[provider].some(name => env[name]) || p.paidOverageEnabled !== false) continue
     const model = planner ? p.goalPlanner?.[tier] : p[tier]
@@ -110,8 +132,7 @@ export function plan(task, config, history, override, env = process.env, planner
     const used = history.filter(row => row.provider === provider)
       .reduce((sum, row) => sum + row.estimatedUnits, 0)
     check(Number.isSafeInteger(used) && used >= 0)
-    const weight = remaining === null ? 1 : remaining / 100
-    candidates.push({ provider, model, score: (used + estimatedUnits) / weight })
+    candidates.push({ provider, model, score: (used + estimatedUnits) / weightOf(remaining) })
   }
   check(candidates.length, 'No eligible model. Check subscriptionVerified, paidOverageEnabled=false, remainingPercent and that no API-key or cloud-routing environment variable is set.')
   candidates.sort((a,b) => a.score - b.score)
@@ -153,7 +174,9 @@ export function managerModels(config, env = process.env) {
 
 // A manager route is a proposal. A tier above the rule estimate needs a written reason and is
 // capped at one tier above it; without a reason the estimate applies. Code also requires an
-// eligible subscription and keeps the rolling provider workload within balanceLimit units.
+// eligible subscription and keeps the rolling workload near each provider's fair share, which
+// follows the limits that are left. With equal or unknown limits that is 50/50 and a provider may
+// be balanceLimit units ahead of the other.
 export const balanceLimit = 16
 // `down` lists providers whose worker already failed to run in this session.
 export function routeTask(task, {config, log, env, down = []}, proposal) {
@@ -176,7 +199,10 @@ export function routeTask(task, {config, log, env, down = []}, proposal) {
     const other = providers.find(name => name !== proposal.provider)
     const alternative = attempt(other)
     const units = providerUnits(history)
-    if (alternative && units[proposal.provider] + chosen.estimatedUnits - units[other] > balanceLimit) {
+    const own = units[proposal.provider] + chosen.estimatedUnits
+    const [weight, otherWeight] = [proposal.provider, other].map(name => weightOf(remainingOf(config[name])))
+    const fairShare = (own + units[other]) * weight / (weight + otherWeight)
+    if (alternative && 2 * (own - fairShare) > balanceLimit) {
       chosen = alternative
       adjusted.push('balance')
     }
