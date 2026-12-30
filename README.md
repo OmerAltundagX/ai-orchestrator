@@ -15,6 +15,24 @@ Give it a goal in one sentence. A manager model splits it into small tasks, chea
 
 The models only write text and scoped edits. The orchestrator itself runs Git, Godot and the tests.
 
+## Does it save anything?
+
+Measured on 2026-12-30 with six real bugs from one Godot game. Each run got the same goal in its own copy of the game, and hidden regression tests judged the result. Costs are list prices, not subscription quota.
+
+| Setup | Cost of all six | Average time | Jobs that passed every original hidden test |
+|---|---|---|---|
+| **Orchestrator, Claude only** | $1.16 | 5.8 min | 6 of 6 |
+| **Orchestrator, Astra as manager** | $1.48 | 6.1 min | 6 of 6 |
+| GPT-6.3 Astra alone | $3.50 | | 6 of 6 |
+| Claude Opus 5.6 alone | $7.15 | | 6 of 6 |
+| GPT-6.2 Sol alone | $1.96 | 4.0 min | 6 of 6 |
+| Claude Sonnet 5.5 alone | $1.72 | 1.3 min | 6 of 6 |
+| Claude Haiku 5.5 alone | $0.71 | 4.3 min | 5 of 6 |
+
+One extra test was written after the first round. Both orchestrator setups, Opus, Sol and Haiku pass it; Astra and Sonnet alone do not.
+
+Read it with care: every job ran once per setup, some runs shared a busy computer, and the orchestrator was improved while looking at these same six bugs. It used `scout` and `quickJobs`, which are off by default. A cheap model alone is faster. What the orchestrator adds is a tested, reviewed commit on its own branch without anyone watching.
+
 ## Requirements
 
 - Windows with PowerShell, Node 24.12 or later 24.x, and Git for Windows
