@@ -2,12 +2,14 @@
   "language": "en",
   "notify": true,
   "timeoutSeconds": 900,
+  "quickJobs": false,
   "godot": null,
   "claude": {
     "manager": {
       "primary": null,
       "fallback": null
     },
+    "scout": null,
     "subscriptionVerified": false,
     "paidOverageEnabled": true,
     "available": [],
@@ -26,6 +28,7 @@
       "fallback": null,
       "minWeeklyPercent": null
     },
+    "scout": null,
     "subscriptionVerified": false,
     "paidOverageEnabled": true,
     "available": [],

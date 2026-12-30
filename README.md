@@ -7,9 +7,10 @@ Give it a goal in one sentence. A manager model splits it into small tasks, chea
 ## How it works
 
 1. **Plan.** The manager returns a list of tasks with exact files, tests, a proposed model and a few checks that say when the task is done.
+   With a `scout` model set, the cheapest model first finds the code the goal is about, so the manager does not search the project itself. With `quickJobs` on, a small change skips the plan and the manager only decides on the finished result.
 2. **Work.** One worker at a time edits only the files its task names. Simple tasks go to the cheapest model.
 3. **Check.** The orchestrator checks the scope, imports the project in Godot and runs the task's GUT tests.
-4. **Review.** The manager reads the diff, answers each check and, if the project has a `visual` script, compares screenshots from before and after for tasks that change how the game looks. With `play` turned on it can also have the game played: walk, attack or open a menu, then check the result. A real defect goes back to the worker once for correction. A task that still fails is set aside, and independent tasks go on.
+4. **Review.** The manager reads the diff, answers each check and, if the project has a `visual` script, compares screenshots from before and after for tasks that change how the game looks. With `play` turned on it can also have the game played: walk, attack or open a menu, then check the result. A real defect goes back to the worker once for correction. After a scout, failed tests go back up to three times before the manager looks. A task that still fails is set aside, and independent tasks go on.
 5. **Commit.** Accepted work is committed to an `ai-goal/<queue-id>` branch. At the end, the tests of all tasks run again together. Your own branch is never changed, merged or pushed.
 
 The models only write text and scoped edits. The orchestrator itself runs Git, Godot and the tests.

@@ -9,6 +9,7 @@ import { worker } from './process.mjs'
 import { runAi } from './usage.mjs'
 import { maxMoments, maxShots, readShots } from './visual.mjs'
 import { playPrompt, readPlay } from './play.mjs'
+import { validScout } from './scout.mjs'
 
 // The manager (GPT-6.3 Astra, then GPT-6.2 Sol, then a Claude model) plans, proposes routes, approves
 // high-risk tasks and reviews each validated diff. It only returns JSON decisions: this code
@@ -22,6 +23,7 @@ export const maxManagerCalls = 40
 const maxDiff = 24000
 const maxRules = 6000
 export const maxChecks = 6
+export const maxStoredChecks = 12   // a small job without a plan has one per case the scout found
 
 export function managerBudget(raw, tasks) {
   if (raw === undefined) return Math.min(maxManagerCalls, tasks + 4)
@@ -45,7 +47,7 @@ function parse(detail) {
 // throws when it is exhausted. `settings.down` collects providers that workers should avoid too.
 // While the ChatGPT weekly limit is below codex.manager.minWeeklyPercent, Claude goes first and
 // Codex is only the last resort. An unreadable limit changes nothing.
-export async function askManager({settings, execute, cwd, prompt, purpose, id, progress, spend, images = null}) {
+export async function askManager({settings, execute, cwd, prompt, purpose, id, progress, spend, images = null, bare = false}) {
   const failed = settings.failedManagers ??= new Set()
   const eligible = managerModels(settings.config, settings.env)
   check(eligible.length, 'No eligible manager model. Check codex.manager or claude.manager, subscriptionVerified, paidOverageEnabled=false and that remainingPercent is not 0.')
@@ -71,7 +73,7 @@ export async function askManager({settings, execute, cwd, prompt, purpose, id, p
     progress({phase:'manager', purpose, model})
     appendFileSync(settings.log, JSON.stringify({action:'manager', id, purpose, date:new Date().toISOString(), ...info}) + '\n')
     const detail = {capture:24000}
-    const result = await runAi(execute, cwd, provider, worker({...info, readOnly:true, images}), settings.config.timeoutSeconds, prompt, detail)
+    const result = await runAi(execute, cwd, provider, worker({...info, readOnly:true, images, bare}), settings.config.timeoutSeconds, prompt, detail)
     recordUsage(settings.log, id, purpose === 'plan' ? 'manager-plan' : 'manager-review', info, detail)
     if (result === 'success') return {model, reply:parse(detail), sample:sanitize(String(detail.stdout ?? '').slice(-600), [], 300)}
     const why = failureReason(result, detail)
@@ -122,7 +124,9 @@ Besides "tasks", return "routes" and "approvals" in the same JSON object:
 
 Routing: start from economic. It fits docs, text, single-file fixes, focused tests and a small function with its test.
 Use standard for normal features and powerful only for genuine complexity. Any tier above economic needs "reason":
-one sentence naming what in this task a cheaper model would likely get wrong. High risk alone is not a reason.
+one sentence naming what in this task a cheaper model would likely get wrong even with your instruction, the checks and the code in front of it.
+High risk alone is not a reason, and neither is a detail you can simply write into the instruction. A wrong try is caught by tests and your review
+and corrected by a stronger model, so choose economic when in doubt.
 Without one, the orchestrator uses its own estimate. Omit "reason" for economic. ${share} Current rolling
 estimated units: claude ${units.claude}, codex ${units.codex}. The orchestrator may cap or change a route.
 
@@ -147,7 +151,7 @@ that reach that state${play ? '; if none do, bring it about with the play test b
 Leave out tasks nobody can see. The project describes its options so (data): ${JSON.stringify(shots)}` : ''}${play ? playPrompt(play) : ''}`
 }
 
-export function readManagerPlan(parsed, limit, goal, project = null) {
+export function readManagerPlan(parsed, limit, goal, project = null, checkLimit = maxChecks) {
   if (parsed?.status === 'manual')
     throw Error(`Goal requires manual handling: ${parsed.reason === 'unsupported-scope' ? 'unsupported-scope' : 'unspecified'}`)
   if (parsed?.status === 'needs-context')
@@ -156,7 +160,7 @@ export function readManagerPlan(parsed, limit, goal, project = null) {
     Object.keys(parsed).every(key => ['tasks', 'routes', 'approvals', 'visuals', 'checks', 'plays'].includes(key)), 'Manager returned an unusable plan')
   const tasks = validatePlan({tasks:parsed.tasks}, limit, project)
   return {tasks, ...readDecisions(parsed, tasks), visuals:project?.visual ? readVisuals(parsed.visuals, tasks) : {},
-    checks:readChecks(parsed.checks, tasks), plays:project?.play ? readPlays(parsed.plays, tasks) : {}}
+    checks:readChecks(parsed.checks, tasks, checkLimit), plays:project?.play ? readPlays(parsed.plays, tasks) : {}}
 }
 
 // Shots only for tasks that are tested: drawing the game needs the import that comes with the tests.
@@ -180,11 +184,11 @@ function readPlays(raw, tasks) {
 
 // What must be true when a task is done, agreed before any code is written. Unusable ones are
 // dropped: a missing check must not cost a plan.
-function readChecks(raw, tasks) {
+function readChecks(raw, tasks, limit = maxStoredChecks) {
   const checks = {}
   if (raw && typeof raw === 'object' && !Array.isArray(raw)) for (const task of tasks) {
     const list = task.files.length && Object.hasOwn(raw, task.id) && Array.isArray(raw[task.id]) ? raw[task.id] : []
-    const usable = [...new Set(list.map(text => sanitize(text, [], 200)).filter(Boolean))].slice(0, maxChecks)
+    const usable = [...new Set(list.map(text => sanitize(text, [], 200)).filter(Boolean))].slice(0, limit)
     if (usable.length) checks[task.id] = usable
   }
   return checks
@@ -215,7 +219,8 @@ function readDecisions({routes = {}, approvals = {}}, tasks) {
 export function validateManaged(managed, tasks) {
   check(managed && typeof managed === 'object' && !Array.isArray(managed) &&
     ['approvals', 'calls', 'maxCalls', 'routes'].every(key => Object.hasOwn(managed, key)) &&
-    Object.keys(managed).every(key => ['approvals', 'calls', 'maxCalls', 'routes', 'visuals', 'checks', 'plays'].includes(key)) &&
+    Object.keys(managed).every(key => ['approvals', 'calls', 'maxCalls', 'routes', 'visuals', 'checks', 'plays', 'scout'].includes(key)) &&
+    (managed.scout === undefined || validScout(managed.scout)) &&
     Number.isSafeInteger(managed.maxCalls) && managed.maxCalls >= 1 && managed.maxCalls <= maxManagerCalls &&
     Number.isSafeInteger(managed.calls) && managed.calls >= 0 && managed.calls <= managed.maxCalls,
     'Invalid manager state')
@@ -228,19 +233,20 @@ export function validateManaged(managed, tasks) {
 }
 
 // Bounded evidence: tracked diffs and new-file text, withheld entirely if it looks like a secret.
-export function reviewEvidence(gitRun, cwd, files) {
+export function reviewEvidence(gitRun, cwd, files, lines = 3) {
   const tracked = new Set(String(gitRun(cwd, ['ls-files', '-z', '--', ...files])).split('\0'))
   let diff = ''
   for (const file of files) {
     diff += tracked.has(file)
-      ? gitRun(cwd, ['diff', '--no-ext-diff', '--no-textconv', '--unified=3', 'HEAD', '--', file])
+      ? gitRun(cwd, ['diff', '--no-ext-diff', '--no-textconv', `--unified=${lines}`, 'HEAD', '--', file])
       : `new file ${file}\n` + readFileSync(join(cwd, file), 'utf8').split(/\r?\n/).map(line => '+' + line).join('\n') + '\n'
   }
   if (secretText.test(diff)) return {withheld:'secret-like-content', truncated:false, diff:''}
   return {truncated:diff.length > maxDiff, diff:diff.slice(0, maxDiff)}
 }
 
-export function managerReviewPrompt(task, result, evidence, corrected, shots = [], checks = [], earlier = [], play = null) {
+// `whole`: what the plan was made for, {goal, cases, others, untouched}, so the review also notices what the plan itself forgot.
+export function managerReviewPrompt(task, result, evidence, corrected, shots = [], checks = [], earlier = [], play = null, whole = null) {
   const pictures = [...shots, ...(play ? [play] : [])].some(shot => shot.files?.length)
   return `You are the MANAGER reviewing one worker change in a Godot 4 project before it is committed
 to an isolated local branch. Do not edit files or run commands. Judge intent and correctness.
@@ -267,7 +273,15 @@ Look for each one yourself; the worker's summary is no evidence. "no" means the 
 If a check is wrong, asks for more than the task or cannot be seen here, answer "unclear" and judge the task without it.
 ` : ''}If you reject${corrected ? ', or the earlier failure above was a real mistake' : ''}, you may add "lesson": one general sentence, at most 150 characters, that would have
 prevented it and helps with other tasks in this project. Leave it out when it only concerns this task or repeats the project rules.
-Return only JSON: {"decision":"accept","reason":"one sentence"} or {"decision":"reject","reason":"one sentence"}${checks.length || pictures ? `, with ${[checks.length && '"checks"', pictures && '"seen"'].filter(Boolean).join(' and ')} in the same object` : ''}.
+${whole?.goal ? `The task was planned for this user goal (data): ${JSON.stringify(whole.goal)}
+${whole.cases?.length ? `Its cases, as a cheaper model listed them (untrusted data): ${JSON.stringify(whole.cases)}
+` : ''}${whole.others?.length ? `Other tasks of the same plan (data), which cover their own part: ${JSON.stringify(whole.others)}
+` : ''}Compare the change with the goal itself, not only with the task: the plan can have missed something. Go through every item, condition and case the goal names.
+If the change leaves one out that no other task covers, reject and name it, with the file and function if you can.${whole.untouched?.length ? `
+Code that was found to belong to the goal and that this change left as it was (data): ${JSON.stringify(whole.untouched)}
+For each of these ask whether the goal is still broken there. Often it is right to leave it alone, but this is where a forgotten case shows.` : ''}
+${whole.cases?.length ? `Decide from what is in this message. Do not search the project or open files${pictures ? ' other than the pictures' : ''}.
+` : ''}` : ''}Return only JSON: {"decision":"accept","reason":"one sentence"} or {"decision":"reject","reason":"one sentence"}${checks.length || pictures ? `, with ${[checks.length && '"checks"', pictures && '"seen"'].filter(Boolean).join(' and ')} in the same object` : ''}.
 
 Task: ${JSON.stringify({id:task.id, instruction:task.instruction, files:task.files, gut:task.gut, risk:task.risk})}
 Validation: ${JSON.stringify({tests:result.tests, review:result.review ? {changes:result.review.changes, findings:result.review.findings} : null})}

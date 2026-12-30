@@ -114,14 +114,15 @@ const claudeEnv = {CLAUDE_CODE_DISABLE_CLAUDE_MDS:'1', CLAUDE_CODE_DISABLE_AUTO_
 
 const claudeCli = win ? join(env.USERPROFILE ?? '','.local','bin','claude.exe') : 'claude'
 
+// `bare`: a reply from the prompt alone, without tools. Codex has no such switch and is told so in the prompt.
 // `images`: {dir, files} of screenshots a read-only manager should see. Claude opens them with Read,
 // Codex gets them attached.
-export function worker({provider, model, readOnly = false, images = null}) {
+export function worker({provider, model, readOnly = false, images = null, bare = false}) {
   if (provider === 'claude') return [claudeCli,
     ['-p','--model',model,'--permission-mode',readOnly ? 'default' : 'acceptEdits','--no-session-persistence',
       '--output-format','json','--system-prompt',claudeSystem(readOnly),...(images ? ['--add-dir',images.dir] : []),
       '--strict-mcp-config','--disable-slash-commands','--setting-sources','project,local',
-      '--tools',readOnly ? 'Read,Glob,Grep' : 'Read,Glob,Grep,Edit,Write',
+      '--tools',bare ? '' : readOnly ? 'Read,Glob,Grep' : 'Read,Glob,Grep,Edit,Write',
       '--disallowed-tools',...(readOnly ? ['Edit','Write'] : []),'Bash','WebFetch','WebSearch','Agent','Task','NotebookEdit',
       'Edit(tools/ai-orchestrator/**)','Write(tools/ai-orchestrator/**)'], claudeEnv]
   // codex exec (0.179) does not inherit the top-level -a: without its own approval_policy the thread

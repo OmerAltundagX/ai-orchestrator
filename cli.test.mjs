@@ -20,6 +20,7 @@ import { listNotice, listText } from './summary.mjs'
 import { noticeCommand } from './notify.mjs'
 import { playHelp, playThrough, readPlay } from './play.mjs'
 import { readManagerPlan, readReview } from './manager.mjs'
+import { codeAt, quickPlan, readScout, scoutModels, untouched, validScout } from './scout.mjs'
 import { scanGodotOutput, stopChildren, validation, watchChildren, run, worker, weeklyRemaining, readCodexWeekly, claudeWeekly, readClaudeWeekly } from './process.mjs'
 import { gitCommand, createWorktree, setAside } from './worktree.mjs'
 import { readShots, shotOptions, takeShots } from './visual.mjs'
@@ -1489,7 +1490,7 @@ test('the lesson list stays short, unique and free of private text',t=>{
 function listFixture(t) {
   const f = managedFixture(t), notices = [], planned = [], outcome = {}
   const execute = async (dir,command,seconds,prompt,detail)=>{
-    const goal = isManager(prompt) && Object.keys(outcome).find(goal=>prompt.includes(JSON.stringify(goal)))
+    const goal = isManager(prompt) && !prompt.includes('reviewing one worker change') && Object.keys(outcome).find(goal=>prompt.includes(JSON.stringify(goal)))
     if (goal) {
       planned.push(goal)
       if (outcome[goal] === 'broken') { detail.stderr = 'Error: usage limit reached'; detail.exitCode = 1; return 'failed' }
@@ -2694,4 +2695,133 @@ test('reports have a readable text in both languages',async t=>{
   assert.equal(readableText(reports.at(-1)),'1 failing\n\nTests failed (4 s)')
   assert.ok(readableText(reports[4]).includes(managerGoal[1]))
   assert.equal(readableText({action:'task'}),null)
+})
+
+// ---- Scout ---------------------------------------------------------------------------------
+const scouting = {...managed,codex:{...managed.codex,scout:'luna'}}
+const isScout = prompt => typeof prompt === 'string' && prompt.startsWith('You are the SCOUT')
+
+// The team above with a scout in front of it.
+function scouted(found, options) {
+  const rest = team(options)
+  return async (dir,command,seconds,prompt,detail)=>{
+    if (!isScout(prompt)) return rest(dir,command,seconds,prompt,detail)
+    assert.ok(command[1].includes('read-only'))
+    options.calls.push({purpose:'scout',model:modelOf(command),prompt})
+    Object.assign(detail,{exitCode:0,stdout:typeof found === 'string' ? found : JSON.stringify(found)})
+    return 'success'
+  }
+}
+
+test('a scout finds the code for the plan, the worker and the review, which also sees what was left alone',async t=>{
+  const {call,local} = managedFixture(t)
+  writeFileSync(join(local,'config.json'),JSON.stringify(scouting))
+  const calls = []
+  const found = {cases:[{case:'The README is right',places:['README.md:1-5'],note:'It is wrong'},
+    {case:'Time stays tested',places:['tests/test_time.gd:1-9','../secret.txt:1-2','missing.gd:1-3']}],tests:[]}
+  const result = await call([...managerGoal,'--execute'],scouted(found,{plan:{tasks:[doc]},calls}))
+  assert.equal(result.result,'success',JSON.stringify(result.stop))
+  assert.deepEqual(calls.map(c=>c.purpose),['scout','plan','worker','review'])
+  assert.equal(calls[0].model,'luna')
+  assert.ok(calls[1].prompt.includes('A scout has already searched the project'))
+  assert.ok(!calls[1].prompt.includes('missing.gd') && !calls[1].prompt.includes('secret.txt'))
+  assert.ok(calls[2].prompt.includes('"goal":"Correct project documentation and improve test coverage"'))
+  assert.ok(calls[2].prompt.includes('"cases":["The README is right","Time stays tested"]'))
+  const review = calls[3].prompt
+  assert.ok(review.includes('The task was planned for this user goal'))
+  const left = review.slice(review.indexOf('left as it was (data)'))
+  assert.ok(left.includes('tests/test_time.gd') && !left.slice(0,left.indexOf('For each of these')).includes('README.md'))
+  assert.deepEqual((await call(['resume',result.id])).result,'preview')
+})
+
+test('without a usable scout result the plan is made as before',async t=>{
+  const {call,local} = managedFixture(t)
+  writeFileSync(join(local,'config.json'),JSON.stringify(scouting))
+  for (const found of ['no idea',{cases:[]},{cases:[{case:'Nowhere',places:['nowhere.gd:1-2']}]}]) {
+    const calls = []
+    const result = await call([...managerGoal,'--prepare'],scouted(found,{plan:{tasks:[doc]},calls}))
+    assert.equal(result.result,'prepared')
+    assert.ok(calls[1].prompt.includes('Pre-collected context'))
+  }
+})
+
+test('scout places are bounded, tracked text files only, and a limit is shared fairly between the cases',()=>{
+  const tracked = ['scripts/a.gd','scripts/b.gd','assets/x.gd','.env']
+  const raw = {cases:[{case:'One',places:['scripts\\a.gd:1-500','assets/x.gd:1-2','.env:1-2','scripts/a.gd:9-2','scripts/a.gd']},{case:'Two',places:['scripts/b.gd:2-3']},{places:['scripts/a.gd:1-2']}],tests:['scripts/b.gd:1-1']}
+  const scout = readScout(raw,tracked)
+  assert.deepEqual(scout,{cases:[{case:'One',places:['scripts/a.gd:1-90']},{case:'Two',places:['scripts/b.gd:2-3']}],tests:['scripts/b.gd:1-1']})
+  assert.ok(validScout(scout))
+  assert.ok(!validScout({...scout,cases:[{case:'One',places:['../a.gd:1-2']}]}))
+  const read = path=>path.includes('a.gd') ? 'x\n'.repeat(400) : 'one\ntwo\nthree\nfour'
+  assert.deepEqual(codeAt(['scripts/a.gd:1-90','scripts/b.gd:2-3','scripts/b.gd:1-1'],'',60,{read}),[{path:'scripts/b.gd',text:'1: one\n2: two\n3: three'}])
+  assert.deepEqual(codeAt(['scripts/a.gd:1-2'],'',900,{read:()=>'api_key = "abcdefghijklmnop"\nx'}),[])
+  assert.deepEqual(untouched(scout,()=>'one\ntwo\nthree',path=>path.includes('b.gd') ? 'one\ntwo\nTHREE' : 'zero\none\ntwo\nthree'),['scripts/a.gd:1-90'])
+  assert.deepEqual(scoutModels(managed,{}),[])
+  assert.deepEqual(scoutModels(scouting,{OPENAI_API_KEY:'x'}),[])
+  assert.deepEqual(scoutModels({...scouting,claude:{...scouting.claude,scout:'mock'}},{}).map(m=>m.provider),['codex','claude'])
+  assert.throws(()=>scoutModels({...scouting,codex:{...scouting.codex,scout:'unknown'}},{}),/Scout model/)
+})
+
+const small = {cases:[{case:'The time test covers midnight',places:['src/clock.gd:1-1']}],tests:['tests/test_time.gd:1-1'],
+  change:['src/clock.gd','tests/test_time.gd'],looks:false}
+
+test('a small job skips the plan when quickJobs is on: the cheapest worker starts and the manager decides on the result',async t=>{
+  const {call,local,cwd,git} = managedFixture(t)
+  mkdirSync(join(cwd,'src'))
+  writeFileSync(join(cwd,'src/clock.gd'),'extends Node\n')
+  git(['add','src/clock.gd']); git(['commit','-qm','Add clock'])
+  const run = async (settings,found = small)=>{
+    writeFileSync(join(local,'config.json'),JSON.stringify({...scouting,...settings}))
+    const calls = []
+    const result = await call(['manage','Cover midnight in the time test','--execute'],scouted(found,{plan:{tasks:[{...regression,dependsOn:[]}],approvals:{regression:'Scoped'}},calls}))
+    assert.equal(result.result,'success',JSON.stringify(result.stop))
+    return {result,calls,purposes:calls.map(c=>c.purpose)}
+  }
+  const {result,calls,purposes} = await run({quickJobs:true})
+  assert.deepEqual(purposes,['scout','worker','review'])
+  const [task] = result.tasks
+  assert.deepEqual([task.id,task.instruction,task.gut,task.risk,task.approvedBy],['change','Cover midnight in the time test',['test_time'],'high','manager'])
+  assert.deepEqual([task.files,task.runs[0].tier],[['tests/test_time.gd'],'economic'])   // the one it changed
+  assert.ok(calls[1].prompt.includes('"files":["src/clock.gd","tests/test_time.gd"]'))
+  assert.ok(calls[1].prompt.includes('"checks":["The time test covers midnight"]'))
+  assert.ok(calls[2].prompt.includes('Decide from what is in this message'))
+  assert.equal((await call(['resume',result.id])).result,'preview')
+  // Off by default, and never for something a manager should think about first.
+  assert.deepEqual((await run({})).purposes,['scout','plan','worker','review'])
+  assert.deepEqual((await run({quickJobs:true},{...small,looks:true})).purposes,['scout','plan','worker','review'])
+})
+
+test('only a bounded change in ordinary tested files counts as a small job',()=>{
+  const project = {editableDirs:null,sensitive:['^data/maps/']}
+  const plan = (scout,goal = 'Fix it')=>quickPlan(goal,{...small,...scout},'codex',project)
+  assert.deepEqual(plan({}).tasks[0].files,['src/clock.gd','tests/test_time.gd'])
+  assert.deepEqual(plan({}).routes,{change:{provider:'codex',tier:'economic'}})
+  const many = Array.from({length:8},(_,n)=>`src/f${n}.gd`)
+  for (const scout of [{looks:true},{looks:undefined},{change:undefined},{change:['tests/test_time.gd']},{change:['src/a.tscn','tests/test_time.gd']},
+    {change:['data/maps/inn.txt','tests/test_time.gd']},{change:['addons/x.gd','tests/test_time.gd']},{change:many},{change:['src/clock.gd'],tests:[]}])
+    assert.equal(plan(scout),null,JSON.stringify(scout))
+  assert.equal(plan({},'x'.repeat(1600)),null)
+})
+
+test('after a scout a worker may repair failed tests three times, the last time a tier higher, without a review in between',async t=>{
+  const {call,local} = managedFixture(t)
+  writeFileSync(join(local,'config.json'),JSON.stringify({...scouting,codex:{...scouting.codex,economic:'luna',standard:'sol'},claude:{...scouting.claude,subscriptionVerified:false}}))
+  const task = {...regression,dependsOn:[]}, calls = []
+  const failing = passing.replace('Passing Tests      1','Passing Tests      0').replace('Failing Tests      0','Failing Tests      1')
+  const run = async (gut,reviews = [])=>{
+    calls.length = 0
+    const inner = correcting({tasks:[task],calls,gut:[...gut],reviews,texts:['# 1\n','# 2\n','# 3\n','# 4\n','# 5\n']})
+    return call(['manage','Cover midnight in the time test','--execute'],async (...args)=>{
+      if (!isScout(args[3])) return inner(...args)
+      Object.assign(args[4],{exitCode:0,stdout:JSON.stringify({...small,cases:[{case:'Midnight',places:['tests/test_time.gd:1-1']}]})})
+      return 'success'
+    })
+  }
+  const ok = await run([failing,failing,failing])
+  assert.equal(ok.result,'success',JSON.stringify(ok.stop))
+  assert.deepEqual(calls.map(c=>c.purpose),['plan','worker','worker','worker','worker','review'])
+  assert.deepEqual(ok.tasks[0].runs.map(r=>r.tier),['economic','economic','economic','standard'])
+  const stopped = await run([failing,failing,failing,failing])
+  assert.equal(stopped.result,'blocked')
+  assert.equal(calls.filter(c=>c.purpose==='worker').length,4)
 })

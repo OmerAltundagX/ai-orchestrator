@@ -96,7 +96,9 @@ The planner must not edit files or run tests itself.
 Future workers are allowed to make scoped edits. The orchestrator itself runs Godot import and
 the targeted GUT selectors, so never tell a worker to run commands, scripts or tests.
 
-Plan a maximum of ${limit} tasks. Do not split simple tasks.
+Plan a maximum of ${limit} tasks, and as few as possible. Every task costs its own worker, test runs and review, so one fix or one feature
+with its tests is ONE task, even when it touches several files. Never make a separate task for tests of the same change.
+Split only when the files do not fit the limit below or the goal names things that have nothing to do with each other.
 Code checks these limits, and one broken limit makes the whole plan invalid:
 - "instruction": one line of at most 1200 characters.
 - "files": at most ${maxFiles}. "maxChangedFiles": from 1 to the number of files, or 0 without files.
