@@ -707,6 +707,11 @@ export async function goalCommand({action, arg, values, project, findProject = (
       // worker is a cheap model with the code in its prompt, and a failed test or import costs no review: it gets
       // more tries at those, the last one a tier higher. A rejection by the manager is still corrected once.
       const rounds = {checks:0, manager:0}
+      // A cheap model that gives up, or whose repair changed nothing, will not get further: hand over to the next tier.
+      const stronger = (ok, message, why) => {
+        if (ok || !queue.managed?.scout || info?.tier !== 'economic') return settle(ok, message)
+        throw Object.assign(fixable('worker', message, [why, correction?.feedback].filter(Boolean).join(' || ')), {up:true, aside:true})
+      }
       const allowed = source => queue.managed?.scout ? rounds[source] < {checks:3, manager:1}[source] : !correction
       for (;;) {
         try {
@@ -742,11 +747,11 @@ export async function goalCommand({action, arg, values, project, findProject = (
             settle(workerResult === 'success' || workerResult === 'timeout', 'Worker did not complete')
             check(workerResult === 'success', 'Worker did not complete')
             settle(message, 'Worker returned no verifiable completion status')
-            settle(message.status === 'complete', 'Worker reported incomplete work')
+            stronger(message.status === 'complete', 'Worker reported incomplete work', 'An earlier worker stopped here: ' + result.summary)
           } else result.summary = 'Targeted validation only'
           verifyRepository(gitRun, cwd, queue.branch, queue.head, root)
-          if (correction) settle(!same(correction.files, inspectEdits(gitRun, cwd, task, true)) ||
-            !same(correction.hashes, fingerprint(cwd, correction.files)), correction.reason + '. The correction changed nothing.')
+          if (correction) stronger(!same(correction.files, inspectEdits(gitRun, cwd, task, true)) ||
+            !same(correction.hashes, fingerprint(cwd, correction.files)), correction.reason + '. The correction changed nothing.', 'An earlier worker changed nothing')
           files = await validateTask(cwd, task, queue, result, execute, gitRun, save,
             toolsFor(settings.config, project, env, local), join(local, 'logs', id))
           verifyRepository(gitRun, cwd, queue.branch, queue.head, root)
@@ -815,7 +820,7 @@ export async function goalCommand({action, arg, values, project, findProject = (
           const edited = inspectEdits(gitRun, cwd, task, true)
           const reason = cleanSummary(error.message, [root, cwd])
           correction = {feedback:error.feedback, reason, files:edited, hashes:fingerprint(cwd, edited)}
-          rounds[source]++
+          rounds[source] = error.up ? 3 : rounds[source] + 1
           const stay = queue.managed.scout && source === 'checks' && rounds.checks < 3
           // One tier up where the cap allows it: the cheaper model has just missed something.
           let next

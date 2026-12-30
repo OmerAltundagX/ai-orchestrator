@@ -2825,3 +2825,34 @@ test('after a scout a worker may repair failed tests three times, the last time 
   assert.equal(stopped.result,'blocked')
   assert.equal(calls.filter(c=>c.purpose==='worker').length,4)
 })
+
+test('after a scout a cheap worker that gives up or changes nothing hands over to the next tier once',async t=>{
+  const {call,local} = managedFixture(t)
+  writeFileSync(join(local,'config.json'),JSON.stringify({...scouting,codex:{...scouting.codex,economic:'luna',standard:'sol'},claude:{...scouting.claude,subscriptionVerified:false}}))
+  const calls = []
+  const run = async ({texts,gut = [],gaveUp = 0})=>{
+    calls.length = 0
+    const inner = correcting({tasks:[{...regression,dependsOn:[]}],calls,gut,texts})
+    return call(['manage','Cover midnight in the time test','--execute'],async (...args)=>{
+      if (isScout(args[3])) {
+        Object.assign(args[4],{exitCode:0,stdout:JSON.stringify({...small,cases:[{case:'Midnight',places:['tests/test_time.gd:1-1']}]})})
+        return 'success'
+      }
+      const before = calls.length, result = await inner(...args)
+      if (calls.length > before && calls.at(-1).purpose === 'worker' && gaveUp-- > 0)
+        args[4].stdout = args[4].stdout.replace('complete','blocked')
+      return result
+    })
+  }
+  const tiers = result=>result.tasks[0].runs.map(r=>r.tier)
+  const helped = await run({texts:['# 1\n','# 2\n'],gaveUp:1})
+  assert.equal(helped.result,'success',JSON.stringify(helped.stop))
+  assert.deepEqual(tiers(helped),['economic','standard'])
+  assert.ok(calls.at(-2).prompt.includes('An earlier worker stopped here'))
+  const same = await run({texts:['# 3\n','# 3\n','# 4\n'],gut:[passing.replace('Passing Tests      1','Passing Tests      0').replace('Failing Tests      0','Failing Tests      1')]})
+  assert.equal(same.result,'success',JSON.stringify(same.stop))
+  assert.deepEqual(tiers(same),['economic','economic','standard'])
+  const stopped = await run({texts:['# 5\n','# 6\n','# 7\n'],gaveUp:3})
+  assert.equal(stopped.result,'blocked')
+  assert.deepEqual(tiers(stopped),['economic','standard'])
+})
