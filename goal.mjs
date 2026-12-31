@@ -1,5 +1,6 @@
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { createHash, randomUUID } from 'node:crypto'
+import { freemem } from 'node:os'
 import { join } from 'node:path'
 import { applyLimits, check, selection, readLimits, requireManual, routeTask, managerModels } from './plan.mjs'
 import { askManager, recordUsage, managerBudget, managerPlanPrompt, managerReviewPrompt,
@@ -18,6 +19,7 @@ import { addLesson, lessonsFor } from './lessons.mjs'
 import { playHelp, playThrough } from './play.mjs'
 import { reopen, restoreAside } from './retry.mjs'
 import { removeLeftovers } from './clean.mjs'
+import { independent, maxParallelTasks, memoryPerWorker, openAhead } from './ahead.mjs'
 import { prepareWorktree } from './prepare.mjs'
 import { turns } from './turns.mjs'
 import { byproduct, checkpoint, createWorktree, discardWorktree, freeIndex, setAside, gitBackground, gitCommand, gitStatus, inspectEdits, objectId,
@@ -442,9 +444,15 @@ function recoverInterrupted({queue, project, gitRun, root, cwd, local, save, pro
 
 // `project` is the selected project (project.mjs); `findProject` resolves a saved queue's project.
 // `slot` numbers the goals that run side by side, so that each has its own Godot user folder.
-export async function goalCommand({action, arg, values, project, findProject = () => project, local, execute, env,
+export async function goalCommand(options) {
+  const opened = []
+  try { return await runGoal(options, opened) }
+  finally { for (const ahead of opened) await ahead.close() }
+}
+
+async function runGoal({action, arg, values, project, findProject = () => project, local, execute, env,
   gitRun = gitCommand, gitLater = gitRun === gitCommand ? gitBackground : async (...args) => gitRun(...args), slot = 1,
-  readWeekly = readWeeklyLimit, progress = event => console.error(JSON.stringify(event))}) {
+  readWeekly = readWeeklyLimit, freeMemory = freemem, progress = event => console.error(JSON.stringify(event))}, opened) {
   let root = project.root
   check(values.tier === undefined && !values.approve, 'Use --approve-task ID on an executing resume')
   const direct = action === 'submit'
@@ -508,6 +516,8 @@ export async function goalCommand({action, arg, values, project, findProject = (
     limits = latest
     settings.config = applyLimits(configured, limits)
   }
+  const together = settings.config.parallelTasks ?? 1
+  check(Number.isInteger(together) && together >= 1 && together <= maxParallelTasks, `Set "parallelTasks" in local/config.json to a number from 1 to ${maxParallelTasks}`)
   const runGodot = (...args) => godotTurn(() => execute(...args))
   const runGame = (...args) => screenTurn(() => runGodot(...args))
   const godotTools = () => {
@@ -588,7 +598,7 @@ export async function goalCommand({action, arg, values, project, findProject = (
         if (!decided) {
           const reply = await askManager({settings, execute, cwd:source, purpose:'plan', id, progress, spend, bare:Boolean(scout),
             prompt:managerPlanPrompt(arg, maxTasks, context, {root:source, log:settings.log, config:settings.config,
-              shots:shotOptions(source, project), lessons:lessonsFor(local, project.name),
+              together:together > 1, shots:shotOptions(source, project), lessons:lessonsFor(local, project.name),
               play:playHelp(source, project)})})
           try { decided = readManagerPlan(reply.reply, maxTasks, arg, project) }
           catch (error) { throw Error(error.message + (reply.reply === undefined ? '. Response: ' + reply.sample : '')) }
@@ -629,9 +639,34 @@ export async function goalCommand({action, arg, values, project, findProject = (
   const first = queue.tasks.find(task => queue.results[task.id]?.status !== 'done' && !stuck.has(task.id))
   if (values['approve-task']) check(first?.id === values['approve-task'] && first.risk === 'high',
     'Approval must name the next high-risk task in the saved plan')
+  const ahead = openAhead({local, id, root, gitRun, gitLater})
+  opened.push(ahead)
+  let current
+  // Starts workers for later tasks that need nothing from the ones before them.
+  const writeAhead = () => {
+    if (!queue.managed || together < 2) return
+    const stops = task => task.risk === 'high' && !queue.managed.approvals[task.id]
+    for (const task of independent(queue.tasks, queue.results, {current, stops, started:ahead.has})) {
+      // Each one needs an attempt and a review of its own, besides those of the current task.
+      if (ahead.running >= together - 1 || ahead.size >= together || queue.attempts + ahead.size >= queue.maxAttempts ||
+        queue.managed.calls + ahead.size + 1 >= queue.managed.maxCalls || freeMemory() < memoryPerWorker) return
+      let info
+      try { info = routeTask(task, {...settings, down:[...down]}, queue.managed.routes[task.id]) } catch { return }
+      progress({phase:'ahead', id, task:task.id, provider:info.provider, model:info.model, tier:info.tier})
+      charge(settings, 'task', info, id)
+      ahead.start({task, info, head:queue.head, ended:writeAhead, work:async (cwd, detail) => {
+        verifyAiSettings(cwd)
+        const result = await runAi(execute, cwd, info.provider, worker(info), info.seconds, taskPrompt(task, queue, undefined,
+          embeddedFiles(cwd, task, info.provider, queue.managed.scout), lessonsFor(local, project.name)), detail)
+        recordUsage(settings.log, id, 'worker', info, detail)
+        return result
+      }})
+    }
+  }
   for (const task of queue.tasks) {
     const previous = Object.hasOwn(queue.results, task.id) ? queue.results[task.id] : null
     if (previous?.status === 'done' || stuck.has(task.id)) continue
+    current = task.id
     settled = false
     if (queue.attempts >= queue.maxAttempts) {
       queue.stop = {kind:'budget', task:task.id}
@@ -653,9 +688,9 @@ export async function goalCommand({action, arg, values, project, findProject = (
         break
       }
       // Every task shifts the limits, and other sessions use them too.
-      if (!fresh) await refreshLimits()
+      if (!fresh && !ahead.has(task.id)) await refreshLimits()
       fresh = false
-      try { info = routeTask(task, {...settings, down:[...down]}, queue.managed?.routes[task.id]) }
+      try { info = ahead.info(task.id) ?? routeTask(task, {...settings, down:[...down]}, queue.managed?.routes[task.id]) }
       catch (error) {
         // Checking finished edits again needs no worker; only a correction would.
         if (!previous?.recheck) {
@@ -702,7 +737,9 @@ export async function goalCommand({action, arg, values, project, findProject = (
       queue.results[task.id] = result
       queue.stop = {kind:'interrupted', task:task.id}
       save()
-      progress({phase:ready ? 'rechecking' : 'running', id, task:task.id, attempt:queue.attempts, ...(ready ? {} : info), risk:task.risk})
+      progress({phase:ready ? 'rechecking' : 'running', id, task:task.id, attempt:queue.attempts, ...(ready ? {} : info), risk:task.risk,
+        ...(ahead.has(task.id) ? {ahead:true} : {})})
+      writeAhead()
       const lessons = queue.managed ? lessonsFor(local, project.name) : []
       const shotDir = join(local, 'shots', id)
       const wanted = task.files.length ? queue.managed?.visuals?.[task.id] ?? [] : []
@@ -756,12 +793,16 @@ export async function goalCommand({action, arg, values, project, findProject = (
             if (earlier && same(earlier.files, edited) && same(earlier.hashes, fingerprint(cwd, edited)))
               throw fixable('manager', 'Manager rejected the change: ' + earlier.feedback, earlier.feedback)
           } else if (task.files.length) {
-            const detail = {capture:4000}
-            charge(settings, 'task', info, id)
+            const early = ahead.has(task.id)
+            const written = early ? await ahead.take(task, cwd, queue.head) : null
+            if (early && !written) progress({phase:'ahead-dropped', id, task:task.id})
+            if (written) result.runs.at(-1).started = written.started
+            const detail = written?.detail ?? {capture:4000}
+            if (!written) charge(settings, 'task', info, id)
             workerWasRun = true
-            workerResult = await runAi(execute, cwd, info.provider, worker(info), info.seconds, taskPrompt(task, queue, correction,
+            workerResult = written ? written.result : await runAi(execute, cwd, info.provider, worker(info), info.seconds, taskPrompt(task, queue, correction,
               embeddedFiles(cwd, task, info.provider, queue.managed?.scout), lessons), detail)
-            recordUsage(settings.log, id, correction ? 'correction' : 'worker', info, detail)
+            if (!written) recordUsage(settings.log, id, correction ? 'correction' : 'worker', info, detail)
             if (detail.usage) result.runs.at(-1).usage = detail.usage
             result.worker = {result:workerResult, exitCode:detail.exitCode ?? null}
             Object.assign(result.runs.at(-1),{workerResult,exitCode:result.worker.exitCode})

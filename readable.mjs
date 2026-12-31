@@ -128,6 +128,7 @@ const languages = {
 
 // Anything not listed stays in English.
 const turkishErrors = [
+  [/^Set "(parallel\w+)" in local\/config\.json to a number from 1 to (\d)$/, 'local/config.json içinde "$1" değerini 1 ile $2 arasında bir sayı yap'],
   [/^Unknown command "(.*?)"\. Did you mean "(.*?)"\?$/, '"$1" diye bir komut yok. "$2" mi demek istedin?'],
   [/^Unknown command "(.*)"$/, '"$1" diye bir komut yok'],
   [/^Unknown option "(.*?)"\. Did you mean "(.*?)"\?$/, '"$1" diye bir seçenek yok. "$2" mi demek istedin?'],

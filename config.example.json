@@ -4,6 +4,7 @@
   "timeoutSeconds": 900,
   "quickJobs": false,
   "parallelGoals": 1,
+  "parallelTasks": 1,
   "godot": null,
   "claude": {
     "manager": {

@@ -23,6 +23,7 @@ import { readManagerPlan, readReview } from './manager.mjs'
 import { codeAt, quickPlan, readScout, scoutModels, untouched, validScout } from './scout.mjs'
 import { scanGodotOutput, stopChildren, validation, watchChildren, run, worker, weeklyRemaining, readCodexWeekly, claudeWeekly, readClaudeWeekly } from './process.mjs'
 import { gitBackground, gitCommand, createWorktree, setAside } from './worktree.mjs'
+import { independent } from './ahead.mjs'
 import { prepareWorktree } from './prepare.mjs'
 import { turns } from './turns.mjs'
 import { readShots, shotOptions, takeShots } from './visual.mjs'
@@ -1110,6 +1111,116 @@ test('a worker that cannot run is replaced by the other provider for the rest of
   assert.equal((await call(['resume',result.id])).attempts,3)
 })
 
+// Tasks written at the same time; `write(id, dir, detail)` runs before the edit and may give another outcome.
+function aheadFixture(t, tasks, {write = ()=>{}, settings = {}, freeMemory = ()=>Infinity, ...rest} = {}) {
+  const f = managedFixture(t), log = [], dirs = {}
+  writeFileSync(join(f.local,'config.json'),JSON.stringify({...managed,parallelTasks:2,...settings}))
+  const others = crew({tasks,log,...rest})
+  const execute = async (dir,command,seconds,prompt,detail)=>{
+    if (prompt && !isManager(prompt)) {
+      const {id} = tasks.find(task=>prompt.includes(JSON.stringify(task.files)))
+      ;(dirs[id] ??= []).push(dir)
+      const outcome = await write(id,dir,detail)
+      if (outcome) { log.push(id+':'+outcome); detail.exitCode = 1; return outcome }
+    }
+    return others(dir,command,seconds,prompt,detail)
+  }
+  const go = (...args)=>f.call(args.length ? args : [...managerGoal,'--execute'],execute,{},{freeMemory})
+  const copies = ()=>existsSync(join(f.local,'ahead')) ? readdirSync(join(f.local,'ahead')) : []
+  return {...f,log,dirs,go,copies,started:()=>f.events.filter(e=>e.phase === 'ahead').map(e=>e.task)}
+}
+const apart = [part('one','tests/test_time.gd'),part('two','tests/test_two.gd')]
+
+test('independent tasks are written at the same time, then tested and committed in turn',async t=>{
+  const both = meeting(2)
+  const {go,log,dirs,copies,started,git,base,events} = aheadFixture(t,apart,{write:both})   // hangs if they are written in turn
+  const result = await go()
+  assert.equal(result.result,'success',JSON.stringify(result.stop))
+  assert.deepEqual(started(),['two'])
+  assert.notEqual(dirs.one[0],dirs.two[0])
+  assert.deepEqual(log.filter(l=>!l.includes(':')).slice(0,2),['test_one','test_two'])
+  assert.deepEqual(git(['log','--reverse','--format=%s',`${base}..${result.branch}`]).trim().split('\n'),['Complete goal task one','Complete goal task two'])
+  assert.match(git(['show',`${result.branch}:tests/test_two.gd`]),/# two/)
+  assert.deepEqual([result.attempts,result.manager.calls],[2,3])
+  assert.ok(events.find(e=>e.phase === 'running' && e.task === 'two').ahead)
+  assert.deepEqual(copies(),[])
+  assert.equal(git(['worktree','list']).trim().split('\n').length,2)
+  assert.equal((await go('resume',result.id)).result,'preview')
+})
+
+test('only tasks that need nothing from an unfinished one start ahead',()=>{
+  const [one,two] = apart, three = {...part('three','tests/test_three.gd'),dependsOn:['one']}
+  const names = (tasks,results = {},extra = {})=>independent(tasks,results,{current:'one',started:()=>false,stops:()=>false,...extra}).map(x=>x.id)
+  assert.deepEqual(names([one,two,three]),['two'])
+  assert.deepEqual(names([one,two,three],{one:{status:'done'}},{current:'two'}),['three'])
+  assert.deepEqual(names([one,{...two,files:['tests/TEST_time.gd']}]),[])
+  assert.deepEqual(names([one,three,{...two,files:three.files}]),[])   // it comes after three and shares a file
+  assert.deepEqual(names([one,{...two,files:[]}]),[])
+  assert.deepEqual(names([one,two],{two:{status:'failed'}}),[])
+  assert.deepEqual(names([one,two],{},{started:id=>id === 'two'}),[])
+  assert.deepEqual(names([one,two,part('four','docs/A.md')],{},{stops:task=>task.id === 'two'}),[])
+})
+
+test('nobody starts ahead without the setting, the budget or the memory',async t=>{
+  for (const [extra,args] of [[{settings:{parallelTasks:1}},[]],[{freeMemory:()=>2e9},[]],[{},['--max-manager-calls','3']],[{},['--max-attempts','1']]]) {
+    const {go,started} = aheadFixture(t,apart,extra)
+    const result = await go(...managerGoal,'--execute',...args)
+    assert.equal(result.tasks[0].status,'done',JSON.stringify(result.stop))
+    assert.deepEqual(started(),args[0] === '--max-manager-calls' ? ['two'] : [],JSON.stringify(args))   // plan and two reviews fit in three
+  }
+  const {go} = aheadFixture(t,apart,{settings:{parallelTasks:4}})
+  await assert.rejects(go(),/parallelTasks/)
+  assert.match(errorText('Set "parallelTasks" in local/config.json to a number from 1 to 3','tr'),/1 ile 3 arasında/)
+})
+
+test('a worker ahead of its turn that leaves its scope is dropped and the task is written again',async t=>{
+  let first = true
+  const {go,dirs,copies,events} = aheadFixture(t,apart,{write:(id,dir)=>{ if (id === 'two' && first) { first = false; writeFileSync(join(dir,'README.md'),'not mine\n') } }})
+  const result = await go()
+  assert.equal(result.result,'success',JSON.stringify(result.stop))
+  assert.equal(dirs.two.length,2)
+  assert.equal(events.filter(e=>e.phase === 'ahead-dropped').length,1)
+  assert.deepEqual([result.attempts,copies()],[2,[]])
+})
+
+test('a failure ahead of its turn is handled at its turn, and one of the first task stops nobody',async t=>{
+  let down = true
+  const failing = aheadFixture(t,apart,{routes:toClaude,write:id=>{ if (id === 'two' && down) { down = false; return 'failed' } }})
+  const moved = await failing.go()
+  assert.equal(moved.result,'success',JSON.stringify(moved.stop))
+  assert.equal(moved.tasks[1].failover.from,'claude')
+  const {go,copies} = aheadFixture(t,apart,{review:id=>id !== 'one'})
+  const result = await go()
+  assert.deepEqual([result.result,...result.tasks.map(x=>x.status)],['partial','blocked','done'],JSON.stringify(result.stop))
+  assert.deepEqual(copies(),[])
+})
+
+test('when the queue stops, a worker ahead of its turn is stopped too and its task runs on resume',async t=>{
+  let broken = true, stopped = 0
+  const begun = Promise.withResolvers()
+  const {go,copies} = aheadFixture(t,apart,{write:async (id,_,detail)=>{
+    if (!broken) return
+    if (id === 'one') { await begun.promise; return 'timeout' }
+    return new Promise(resolve=>{ detail.stop = ()=>{ stopped++; resolve('failed') }; begun.resolve() })
+  }})
+  const result = await go()
+  assert.deepEqual([result.result,stopped,copies()],['blocked',1,[]])
+  assert.equal(result.tasks[1].status,'pending')
+  broken = false
+  const done = await go('resume',result.id,'--execute')
+  assert.equal(done.result,'success',JSON.stringify(done.stop))
+})
+
+test('copies of a killed run are removed by the next job, those of another project are not',async t=>{
+  const {go,git,local,copies} = aheadFixture(t,apart)
+  const dead = `${randomUUID()}-1`, foreign = `${randomUUID()}-1`
+  git(['worktree','add','-q','--detach','--',join(local,'ahead',dead),'HEAD'])
+  writeFileSync(join(local,'ahead',dead,'README.md'),'half\n')
+  mkdirSync(join(local,'ahead',foreign))
+  assert.equal((await go()).result,'success')
+  assert.deepEqual(copies(),[foreign])
+})
+
 test('failover stops after both providers, and never follows edits or a timeout',async t=>{
   const tasks = [part('one','tests/test_time.gd')]
   const partial = (_,__,dir)=>{ writeFileSync(join(dir,'tests/test_time.gd'),'# half\n'); return 'failed' }
@@ -1904,6 +2015,11 @@ test('running processes are reported and can be stopped together',async()=>{
   watchChildren(pids=>seen.push(pids.length))
   const running = run('.',[process.execPath,['-e','console.log(1); setInterval(()=>{},1000)']],30,undefined,{capture:100})
   assert.deepEqual(seen,[1])
+  const detail = {capture:100}, short = run('.',[process.execPath,['-e','0']],30,undefined,detail)
+  assert.equal(typeof detail.stop,'function')
+  await short
+  assert.equal(detail.stop,undefined)   // an ended process can no longer be stopped by its number
+  seen.length = 1
   stopChildren()
   assert.equal(await running,'failed')
   assert.deepEqual(seen,[1,0])

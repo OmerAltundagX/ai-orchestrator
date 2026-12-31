@@ -297,6 +297,7 @@ export function run(cwd, [exe,args,extra], seconds, input, detail = {}) {
       detached:!win, stdio:['pipe',pipeOutput ? 'pipe' : input ? 'ignore' : 'inherit',pipeOutput || input ? 'pipe' : 'inherit'] })
     track(child)
     detail.stop = () => stopTree(child)
+    child.once('close', () => { delete detail.stop })   // its process ID may belong to another program soon
     const scans = detail.scanGodotImport ? {
       stdout:scanGodotOutput(child.stdout), stderr:scanGodotOutput(child.stderr)
     } : null

@@ -110,7 +110,7 @@ export async function main(argv, cwd, execute = run, env = process.env, adapters
       return await listCommand({local, args:positionals.slice(1), project, execute:values.execute === true, progress, freeMemory,
         parallel:readConfig(local).parallelGoals,
         goalRun:(action, arg, name, values, progress, slot) => goalCommand({action, arg, values, project:findProject(name), findProject, local, execute, env, slot, ...rest,
-          ...(progress ? {progress} : {})}),
+          ...(freeMemory ? {freeMemory} : {}), ...(progress ? {progress} : {})}),
         notice:async report => { if (readConfig(local).notify !== false) await show(...listNotice(report, readLanguage(local))) }})
     }
     if (goal) return await goalCommand({action, arg, values:options, project, findProject, local, execute, env, ...adapters})
