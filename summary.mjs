@@ -11,6 +11,16 @@ const resume = id => `node cli.mjs resume ${shortId(id)} --execute`
 const limitList = (limits, show) => Object.entries(limits)
   .map(([provider, left]) => `${{claude:'Claude', codex:'ChatGPT'}[provider]} ${show(left)}`).join(', ')
 
+// When a limit is renewed, in local time: the time alone when that is within a day.
+export function resetTime(resets, locale) {
+  const at = Date.parse(resets)
+  if (!Number.isFinite(at)) return null
+  return new Date(at).toLocaleString(locale, {hour:'2-digit', minute:'2-digit', hourCycle:'h23', ...(at - Date.now() < 86400000 ? {} : {day:'numeric', month:'short'})})
+}
+
+const shortList = (event, show) => Object.entries(event.short ?? {}).map(([provider, short]) =>
+  `. ${show({claude:'Claude', codex:'ChatGPT'}[provider], short, Math.round(short.minutes / 60))}`).join('')
+
 const languages = {
   en: {
     locale:'en-US',
@@ -19,7 +29,7 @@ const languages = {
     label:{done:'done', aside:'set aside', skipped:'skipped', pending:'pending', blocked:'blocked', failed:'failed', running:'running'},
     title:(done, all, project) => `${done} of ${plural(all, 'task')} done${project ? ` in ${project}` : ''}`,
     passed:count => `${plural(count, 'test')} passed`, corrected:'corrected once', checks:(met, all) => `${met} of ${all} checks confirmed`,
-    played:(right, all) => `played the game, ${right} of ${all} steps as expected`, tookOver:from => `took over from ${from}`,
+    played:(right, all) => `played the game, ${right} of ${all} steps as expected`, cutOff:from => `${from} was stopped by its limit, its edits were kept`, tookOver:from => `took over from ${from}`,
     needs:id => `needs ${id}`, testsOnly:'tests only', approved:'high risk, approved by the manager', unapproved:'high risk, needs your approval',
     unseen:'The screenshots do not show the change itself. Look at it in the game before you merge.',
     saved:path => `Changes saved in ${path}`, shots:paths => `Screenshots: ${paths}`,
@@ -84,7 +94,8 @@ const languages = {
       lesson:e => `Lesson kept for later jobs: ${e.text}`,
       uncommitted:e => `${plural(e.files, 'uncommitted file')} in the project left alone. This job starts from the last commit`,
       overlap:e => `Also changed in your project, so merging may conflict: ${e.files.join(', ')}`,
-      limits:e => `Weekly limit left: ${limitList(e.limits, left => left === null ? 'unknown' : `${left}%`)}`,
+      limits:e => `Weekly limit left: ${limitList(e.limits, left => left === null ? 'unknown' : `${left}%`)}` + shortList(e, (name, short, hours) =>
+        `${name}, ${hours}-hour limit: ${short.remaining}%${short.remaining || !short.resets ? '' : `, resets at ${resetTime(short.resets, 'en-US')}`}`),
       'manager-low':e => `ChatGPT weekly limit: ${e.remaining}% left, below ${e.minimum}%. ${e.model} is the manager now`,
       'manager-limit-unknown':e => `The ChatGPT weekly limit could not be read, continuing with ${e.model}`,
       scout:e => `Finding the code this goal is about (${e.model})`,
@@ -96,6 +107,8 @@ const languages = {
       'ahead-dropped':e => `${e.task}: what was written at the same time could not be used, writing it again`,
       running:e => e.ahead ? `${e.task}: its turn, taking over what ${e.model} wrote at the same time` : `${e.task}: working${e.model ? ` with ${e.model}` : ''}`,
       correction:e => `${e.task}: correcting with ${e.model}. ${e.reason}`,
+      'cut-off':e => `${e.task}: ${e.provider} reached its usage limit while writing. Its edits are kept and checked`,
+      'play-moved':e => e.scene ? `${e.task}: the play test starts in ${e.scene}, which reads its options` : `${e.task}: no scene reads the options of the play test, so it is left out`,
       failover:e => `${e.task}: ${e.from} could not run (${e.reason}), continuing with ${e.model}`,
       'set-aside':e => `${e.task}: set aside. ${e.reason}`,
       done:e => `${e.task}: done`
@@ -109,7 +122,7 @@ const languages = {
     label:{done:'bitti', aside:'ayrıldı', skipped:'atlandı', pending:'bekliyor', blocked:'takıldı', failed:'olmadı', running:'yarım'},
     title:(done, all, project) => `${done}/${all} görev bitti${project ? ` (proje: ${project})` : ''}`,
     passed:count => `${count} test geçti`, corrected:'bir kez düzeltildi', checks:(met, all) => `${met}/${all} ölçüt doğrulandı`,
-    played:(right, all) => `oyun oynandı, ${right}/${all} adım beklendiği gibi`, tookOver:from => `${from} çalışamayınca devraldı`,
+    played:(right, all) => `oyun oynandı, ${right}/${all} adım beklendiği gibi`, cutOff:from => `${from} limite takıldı, yazdıkları kullanıldı`, tookOver:from => `${from} çalışamayınca devraldı`,
     needs:id => `önce şu görev bitmeli: ${id}`, testsOnly:'yalnızca test', approved:'yüksek riskli, yönetici onayladı', unapproved:'yüksek riskli, onayın gerekiyor',
     unseen:"Ekran görüntülerinde değişikliğin kendisi görünmüyor. Birleştirmeden önce oyunda kendin bak.",
     saved:path => `Değişiklikler burada saklandı: ${path}`, shots:paths => `Ekran görüntüleri: ${paths}`,
@@ -174,7 +187,8 @@ const languages = {
       lesson:e => `Sonraki işler için ders yazıldı: ${e.text}`,
       uncommitted:e => `Projede commit'lenmemiş ${e.files} dosya var, onlara dokunulmuyor. İş son commit'ten başlıyor`,
       overlap:e => `Bu dosyalar senin klasöründe de değişmiş, birleştirirken çakışabilir: ${e.files.join(', ')}`,
-      limits:e => `Kalan haftalık limit: ${limitList(e.limits, left => left === null ? 'okunamadı' : `%${left}`)}`,
+      limits:e => `Kalan haftalık limit: ${limitList(e.limits, left => left === null ? 'okunamadı' : `%${left}`)}` + shortList(e, (name, short, hours) =>
+        `${name}, ${hours} saatlik limit: %${short.remaining}${short.remaining || !short.resets ? '' : `, yenilenme ${resetTime(short.resets, 'tr-TR')}`}`),
       'manager-low':e => `ChatGPT haftalık limitinin %${e.remaining} kadarı kaldı (sınır %${e.minimum}). Yönetici artık ${e.model}`,
       'manager-limit-unknown':e => `ChatGPT haftalık limiti okunamadı, ${e.model} ile devam ediliyor`,
       scout:e => `Hedefle ilgili kod aranıyor (${e.model})`,
@@ -186,6 +200,8 @@ const languages = {
       'ahead-dropped':e => `${e.task}: aynı anda yazılan değişiklik kullanılamadı, yeniden yazılıyor`,
       running:e => e.ahead ? `${e.task}: sıra bunda, ${e.model} modelinin aynı anda yazdığı değişiklik alınıyor` : `${e.task}: çalışılıyor${e.model ? ` (${e.model})` : ''}`,
       correction:e => `${e.task}: düzeltiliyor (${e.model}). ${e.reason}`,
+      'cut-off':e => `${e.task}: ${e.provider} yazarken kullanım limitine takıldı. Yazdıkları saklandı, şimdi denetleniyor`,
+      'play-moved':e => e.scene ? `${e.task}: oyun denemesi, seçenekleri okuyan ${e.scene} sahnesinde başlayacak` : `${e.task}: oyun denemesinin seçeneklerini okuyan sahne yok, deneme atlandı`,
       failover:e => `${e.task}: ${e.from} çalışamadı (${e.reason}), ${e.model} devam ediyor`,
       'set-aside':e => `${e.task}: ayrıldı. ${e.reason}`,
       done:e => `${e.task}: bitti`
@@ -257,6 +273,7 @@ export function summarize(report, rows = [], language = 'en', place = null) {
       const looked = (task.play?.steps ?? []).filter(step => step.ok !== undefined)
       if (looked.length) facts.push(t.played(looked.filter(step => step.ok).length, looked.length))
       if (task.correction) facts.push(t.corrected)
+      if (task.cutOff) facts.push(t.cutOff(task.cutOff.provider))
       if (task.failover) facts.push(t.tookOver(task.failover.from))
     } else if (task.aside) label = 'aside'
     else if (blockedBy) { label = 'skipped'; facts.push(t.needs(blockedBy)) }

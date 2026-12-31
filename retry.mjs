@@ -5,12 +5,16 @@ import { byproduct, freeIndex, inspectEdits, setAside, translationOutput, unstag
 
 // Reopens a stopped queue when a person resumes it. Finished edits are checked again before any model
 // runs, because the cause may have been the tools (a false alarm, a full disk, a flaky test) or may
-// have been repaired by hand. Unfinished edits are saved and the task starts again. Edits outside the
+// have been repaired by hand. So are the edits of a worker that its usage limit stopped, when a manager
+// reviews them. Other unfinished edits are saved and the task starts again. Edits outside the
 // task's scope and unexpected commits still wait for a person.
 
 const finished = (task, result) => !task.files.length ||
   (result.worker?.result === 'success' && result.runs?.at(-1)?.responseStatus === 'complete') ||
   result.runs?.at(-1)?.provider === 'validation'   // stopped while being checked again
+
+// In a managed queue: its usage limit stopped the worker, and the edits so far are worth keeping.
+const stoppedByLimit = (queue, result) => Boolean(queue.managed && (result.cutOff || result.worker?.reason === 'quota'))
 
 function freePath(local, path) {
   for (let n = 1; ; n++) if (!existsSync(join(local, `${path}-${n}`))) return `${path}-${n}`
@@ -28,7 +32,8 @@ export function reopen({queue, gitRun, root, cwd, local, save, progress, asidePa
   for (const task of tasks) {
     const result = queue.results[task.id]
     if (!result) continue
-    const ready = finished(task, result)
+    if (stoppedByLimit(queue, result)) result.cutOff ??= {provider:result.runs?.at(-1)?.provider}
+    const ready = finished(task, result) || Boolean(result.cutOff)
     if (partial) {
       // Without its copy (deleted by hand, or a reopening that broke off here) the task starts afresh.
       const copy = join(local, ...result.aside.split('/')), kept = existsSync(copy)

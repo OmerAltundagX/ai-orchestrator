@@ -1,5 +1,6 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { testPath } from './plan.mjs'
 import { check } from './plan.mjs'
 import { validation } from './process.mjs'
 import { sanitize } from './sanitize.mjs'
@@ -52,15 +53,52 @@ export function readPlay(raw) {
   return structuredClone({...(scene ? {scene} : {}), ...(args.length ? {args} : {}), steps})
 }
 
+const textOf = (root, path) => { try { return readFileSync(join(root, ...path.split('/')), 'utf8') } catch { return '' } }
+const mainScene = root => /^run\/main_scene="([^"\n]{1,200})"/m.exec(textOf(root, 'project.godot'))?.[1] ?? null
+
+// The scenes that read the options after "--" of the command line, in their own script or in one of
+// a scene they hold: [{scene, scripts}]. In every other scene options do nothing.
+export function optionScenes(root, tracked) {
+  const own = tracked.filter(path => !path.startsWith('addons/') && !testPath(path))
+  const readers = new Set(own.filter(path => path.endsWith('.gd') && /\bget_cmdline(?:_user)?_args\b/.test(textOf(root, path))))
+  if (!readers.size) return []
+  const parts = new Map(own.filter(path => path.endsWith('.tscn')).map(path =>
+    [path, [...textOf(root, path).matchAll(/^\[ext_resource[^\n]*\bpath="res:\/\/([^"\n]+)"/gm)].map(match => match[1])]))
+  return [...parts.keys()].flatMap(scene => {
+    const seen = new Set([scene])
+    for (const path of seen) for (const part of parts.get(path) ?? []) seen.add(part)
+    const scripts = [...seen].filter(path => readers.has(path))
+    return scripts.length ? [{scene:'res://' + scene, scripts}] : []
+  })
+}
+
+// A play with options must start in a scene that reads them, or it shows the wrong place. One that does
+// not is moved to the scene that knows all its options, or dropped if there is none. When no scene
+// reads options, or an autoload does, the plan is left as it is.
+export function fitPlays(plays, root, scenes, project, moved = () => {}) {
+  const autoloads = /^\[autoload\]\r?\n([\s\S]*?)(?=^\[|(?![\s\S]))/m.exec(textOf(root, 'project.godot'))?.[1] ?? ''
+  const anywhere = [...autoloads.matchAll(/="\*?res:\/\/([^"\n]+)"/g)].some(match => /\bget_cmdline(?:_user)?_args\b/.test(textOf(root, match[1])))
+  if (!scenes.length || anywhere) return plays
+  return Object.fromEntries(Object.entries(plays).flatMap(([task, play]) => {
+    if (!play.args?.length || scenes.some(({scene}) => scene === (play.scene ?? mainScene(root)))) return [[task, play]]
+    const names = play.args.map(arg => arg.slice(2).split('=')[0])
+    const fitting = scenes.filter(({scripts}) => names.every(name => scripts.some(path => textOf(root, path).includes(`"${name}"`))))
+    const best = fitting.find(({scripts}) => scripts.includes(project?.visualHelp)) ?? (fitting.length === 1 ? fitting[0] : null)
+    moved(task, best?.scene ?? null)
+    return best ? [[task, {...play, scene:best.scene}]] : []
+  }))
+}
+
 // What a step list can name: the main scene, the input actions and the autoloads of project.godot.
-export function playHelp(root, project) {
+export function playHelp(root, project, scenes = []) {
   if (!project?.play) return null
   try {
     const text = readFileSync(join(root, 'project.godot'), 'utf8')
     const section = name => new RegExp(`^\\[${name}\\]\\r?\\n([\\s\\S]*?)(?=^\\[|(?![\\s\\S]))`, 'm').exec(text)?.[1] ?? ''
     const names = (body, line) => [...body.matchAll(line)].map(match => match[1]).slice(0, 80)
-    return {mainScene:/^run\/main_scene="([^"\n]{1,200})"/m.exec(text)?.[1] ?? null,
-      actions:names(section('input'), /^([\w./-]{1,60})=\{/gm), autoloads:names(section('autoload'), /^(\w{1,60})="/gm).map(name => '/root/' + name)}
+    return {mainScene:mainScene(root),
+      actions:names(section('input'), /^([\w./-]{1,60})=\{/gm), autoloads:names(section('autoload'), /^(\w{1,60})="/gm).map(name => '/root/' + name),
+      ...(scenes.length ? {optionScenes:scenes.slice(0, 20).map(({scene}) => scene)} : {})}
   } catch { return null }
 }
 
@@ -69,7 +107,9 @@ export const playPrompt = help => `
 Play test: for a task whose effect a player can cause or see in the running game (movement, fighting, a menu, a dialog, a counter),
 also return "plays":{"<task-id>":{"scene":"res://scenes/x.tscn","args":["--option=value"],"steps":[...]}} in the same object. After the tests pass
 the orchestrator starts the game, does the steps in order and shows you the outcome in the review. "scene" and "args" are optional; without a scene
-the main scene starts. Prefer a debug or level scene that needs no menu; the game starts without a save. Steps, at most ${maxSteps} and ${maxPlaySeconds} seconds together:
+the main scene starts. Prefer a debug or level scene that needs no menu; the game starts without a save.${help.optionScenes ? `
+"args" work only in the scenes under "optionScenes"; anywhere else they do nothing and the play shows the wrong place. Use them to start where the
+change can be seen, for example in the right area or next to the right enemy. The screenshot options above, if any, tell what they mean.` : ''} Steps, at most ${maxSteps} and ${maxPlaySeconds} seconds together:
 {"press":["move_right"],"seconds":1} holds input actions; {"click":[480,270]} clicks at viewport pixels; {"wait":0.5};
 {"note":"group:player","property":"position:x"} remembers a value; {"check":"group:player","property":"position:x","test":"increased"} compares with the
 note (increased, decreased, changed, same) or with "value" (==, !=, <, >, <=, >=); {"check":"ShopWindow","test":"exists"} or "missing"; {"shot":true} takes a picture, at most ${maxPictures}.

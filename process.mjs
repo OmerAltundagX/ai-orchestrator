@@ -227,17 +227,21 @@ function stopTree(child) {
   return confirmed
 }
 
-// Percent of the ChatGPT weekly limit that is left, from an account/rateLimits/read result.
-// The weekly window is found by its length, because its position depends on the plan.
-export function weeklyRemaining(result) {
-  const limits = result?.rateLimits
-  const week = [limits?.primary, limits?.secondary].find(window => window?.windowDurationMins === 10080)
-  return Number.isFinite(week?.usedPercent) ? Math.min(100, Math.max(0, 100 - week.usedPercent)) : null
+// What is left of the ChatGPT limits, from an account/rateLimits/read result: {week, short}. `week` is a
+// percentage or null, `short` the window of some hours, {remaining, minutes, resets} or null. The windows
+// are found by their length, because their position depends on the plan.
+export function codexLimits(result) {
+  const windows = [result?.rateLimits?.primary, result?.rateLimits?.secondary].filter(window => Number.isFinite(window?.usedPercent))
+  const left = window => Math.min(100, Math.max(0, 100 - window.usedPercent))
+  const week = windows.find(window => window.windowDurationMins === 10080)
+  const short = windows.find(window => window.windowDurationMins > 0 && window.windowDurationMins < 1440)
+  return {week:week ? left(week) : null, short:short ? {remaining:left(short), minutes:short.windowDurationMins,
+    resets:Number.isFinite(short.resetsAt) ? new Date(short.resetsAt * 1000).toISOString() : null} : null}
 }
 
 // Asks the Codex CLI's app server for the account limits. No model runs and no quota is used.
-// Resolves to null when the limit cannot be read.
-export function readCodexWeekly(seconds = 20, command = codexCli(['app-server'])) {
+// Resolves to null when the limits cannot be read.
+export function readCodexLimits(seconds = 20, command = codexCli(['app-server'])) {
   return new Promise(resolve => {
     const child = spawn(command[0], command[1], {cwd:import.meta.dirname, env:limitedEnv(), shell:false,
       windowsHide:true, detached:!win, stdio:['pipe','pipe','ignore']})
@@ -259,7 +263,7 @@ export function readCodexWeekly(seconds = 20, command = codexCli(['app-server'])
           send({method:'initialized'})
           send({id:2, method:'account/rateLimits/read'})
         } else if (message?.id === 1 || message?.id === 2) {
-          remaining = weeklyRemaining(message.result)
+          remaining = message.id === 2 && message.result ? codexLimits(message.result) : null
           child.stdin.end()
         }
       }
@@ -268,23 +272,30 @@ export function readCodexWeekly(seconds = 20, command = codexCli(['app-server'])
   })
 }
 
-// Percent of the Claude weekly limit that is left, from the reply to /usage. The CLI has no
-// structured field for it, so anything but the expected line counts as unreadable.
-export function claudeWeekly(stdout) {
+// The same for Claude, from the reply to /usage. The CLI has no structured field for it, so anything
+// but the expected lines counts as unreadable. A session is a window of five hours.
+export function claudeLimits(stdout) {
   let reply
   try { reply = JSON.parse(stdout) } catch { return null }
-  const used = /^Current week \(all models\): (\d{1,3}(?:\.\d+)?)% used/m.exec(typeof reply?.result === 'string' ? reply.result : '')
-  return used && reply.is_error === false ? Math.max(0, 100 - Number(used[1])) : null
+  if (reply?.is_error !== false || typeof reply.result !== 'string') return null
+  const line = name => new RegExp(`^${name}: (\\d{1,3}(?:\\.\\d+)?)% used(.*)$`, 'm').exec(reply.result)
+  const left = found => Math.max(0, 100 - Number(found[1]))
+  const week = line('Current week \\(all models\\)'), short = line('Current session')
+  // "resets Jan 1, 2027, 1:30am (Europe/Istanbul)": the time zone of this computer.
+  const reset = /resets ([A-Z][a-z]{2} \d{1,2}), (\d{4}), (\d{1,2})(?::(\d{2}))?(am|pm)/.exec(short?.[2] ?? '')
+  const time = reset ? Date.parse(`${reset[1]}, ${reset[2]} ${reset[3]}:${reset[4] ?? '00'} ${reset[5]}`) : NaN
+  return week || short ? {week:week ? left(week) : null, short:short ? {remaining:left(short), minutes:300,
+    resets:Number.isFinite(time) ? new Date(time).toISOString() : null} : null} : null
 }
 
 // /usage is answered by the CLI itself: no model runs and no quota is used.
-export async function readClaudeWeekly(seconds = 20, command = [claudeCli, ['-p','--no-session-persistence','--output-format','json',
+export async function readClaudeLimits(seconds = 20, command = [claudeCli, ['-p','--no-session-persistence','--output-format','json',
   '--max-turns','1','--tools','','--strict-mcp-config','--setting-sources','project'], claudeEnv]) {
   const detail = {capture:65536}
-  return await run(import.meta.dirname, command, seconds, '/usage', detail) === 'success' ? claudeWeekly(detail.stdout) : null
+  return await run(import.meta.dirname, command, seconds, '/usage', detail) === 'success' ? claudeLimits(detail.stdout) : null
 }
 
-export const readWeeklyLimit = provider => provider === 'claude' ? readClaudeWeekly() : readCodexWeekly()
+export const readProviderLimits = provider => provider === 'claude' ? readClaudeLimits() : readCodexLimits()
 
 // `detail` optionally requests bounded capture or a complete scan of both Godot import streams.
 // While the process runs, `detail.stop` ends it early.

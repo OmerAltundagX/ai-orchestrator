@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { parseArgs } from 'node:util'
 import { check, readLimits, selection } from './plan.mjs'
-import { readWeeklyLimit, run, stopChildren, validation, watchChildren } from './process.mjs'
+import { readProviderLimits, run, stopChildren, validation, watchChildren } from './process.mjs'
 import { acquireLock, recordOwner, releaseLock } from './lock.mjs'
 import { goalCommand } from './goal.mjs'
 import { gitCommand } from './worktree.mjs'
@@ -52,7 +52,7 @@ export async function main(argv, cwd, execute = run, env = process.env, adapters
     if (action === 'health') return health(project, local, env, adapters)
     // Reads the limits of providers set to "auto" from their CLIs. No model runs.
     const limits = ['quota','workers'].includes(action)
-      ? await readLimits(readConfig(local), adapters.readWeekly ?? readWeeklyLimit) : {}
+      ? await readLimits(readConfig(local), adapters.readWeekly ?? readProviderLimits) : {}
     if (action === 'quota') return quota(local, env, limits)
     if (action === 'history') return history(project,local,findProject,gitRun)
     if (action === 'workers') {

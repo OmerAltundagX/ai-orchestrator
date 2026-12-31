@@ -3,12 +3,12 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, renameSync, rmSync, existsSync, unlinkSync, utimesSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { main } from './cli.mjs'
 import { verifyImport, gutOutputErrors, embeddedFiles } from './goal.mjs'
 import { unwrap, runAi, measured } from './usage.mjs'
-import { cleanText, isQueueReport, languageKeys, progressLine, summaryFor } from './summary.mjs'
+import { cleanText, isQueueReport, languageKeys, progressLine, summarize, summaryFor } from './summary.mjs'
 import { plan, classify, modelLevel, requireManual } from './plan.mjs'
 import { collectContext, contextBlock, contextPathOk, limits, goalTerms } from './context.mjs'
 import { failureReason } from './failure.mjs'
@@ -18,10 +18,10 @@ import { stopCause } from './monitor.mjs'
 import { addLesson, lessonsFor } from './lessons.mjs'
 import { listNotice, listText } from './summary.mjs'
 import { noticeCommand } from './notify.mjs'
-import { playHelp, playThrough, readPlay } from './play.mjs'
+import { fitPlays, optionScenes, playHelp, playThrough, readPlay } from './play.mjs'
 import { readManagerPlan, readReview } from './manager.mjs'
 import { codeAt, quickPlan, readScout, scoutModels, untouched, validScout } from './scout.mjs'
-import { scanGodotOutput, stopChildren, validation, watchChildren, run, worker, weeklyRemaining, readCodexWeekly, claudeWeekly, readClaudeWeekly } from './process.mjs'
+import { scanGodotOutput, stopChildren, validation, watchChildren, run, worker, codexLimits, readCodexLimits, claudeLimits, readClaudeLimits } from './process.mjs'
 import { gitBackground, gitCommand, createWorktree, setAside } from './worktree.mjs'
 import { independent } from './ahead.mjs'
 import { prepareWorktree } from './prepare.mjs'
@@ -1221,10 +1221,9 @@ test('copies of a killed run are removed by the next job, those of another proje
   assert.deepEqual(copies(),[foreign])
 })
 
-test('failover stops after both providers, and never follows edits or a timeout',async t=>{
+test('failover stops after both providers, and never follows a timeout',async t=>{
   const tasks = [part('one','tests/test_time.gd')]
-  const partial = (_,__,dir)=>{ writeFileSync(join(dir,'tests/test_time.gd'),'# half\n'); return 'failed' }
-  for (const [worker,state,count] of [[()=>'failed','retry',2],[()=>'launch-error','retry',2],[()=>'timeout','blocked',1],[partial,'blocked',1]]) {
+  for (const [worker,state,count] of [[()=>'failed','retry',2],[()=>'launch-error','retry',2],[()=>'timeout','blocked',1]]) {
     const {call} = managedFixture(t)
     const log = []
     const result = await call([...managerGoal,'--execute'],crew({tasks,routes:toClaude,log,worker}))
@@ -1904,6 +1903,105 @@ test('a notice never puts its text into a command',()=>{
 const walk = {scene:'res://scenes/yard.tscn',args:['--hour=12'],steps:[{note:'group:player',property:'position:x'},{press:['move_right'],seconds:1},
   {check:'group:player',property:'position:x',test:'increased'},{shot:true}]}
 
+// A worker whose usage limit is reached after it has edited its file.
+const half = (_,__,dir)=>{ writeFileSync(join(dir,'tests/test_time.gd'),'# half\n'); return 'failed' }
+const oneFile = [part('one','tests/test_time.gd')]
+const seeing = (execute,prompts)=>(dir,command,seconds,prompt,detail)=>{ if (prompt) prompts.push(prompt); return execute(dir,command,seconds,prompt,detail) }
+
+test('edits of a worker that its usage limit stopped are checked, not written again',async t=>{
+  const {call,git,events} = managedFixture(t), log = [], prompts = []
+  const result = await call([...managerGoal,'--execute'],seeing(crew({tasks:oneFile,routes:toClaude,log,worker:half}),prompts))
+  assert.equal(result.result,'success',JSON.stringify(result.stop))
+  assert.deepEqual(log,['one:claude','test_one'])
+  assert.equal(git(['show',`${result.branch}:tests/test_time.gd`]),'# half\n')
+  assert.deepEqual([result.attempts,result.tasks[0].cutOff,result.tasks[0].failover],[1,{provider:'claude'},undefined])
+  assert.deepEqual(events.filter(e=>e.phase === 'cut-off').map(e=>[e.provider,e.files]),[['claude',['tests/test_time.gd']]])
+  assert.match(prompts.at(-1),/reached its usage limit and was stopped/)
+  assert.match(summarize(result,[],'tr'),/claude limite takıldı, yazdıkları kullanıldı/)
+})
+
+test('what a stopped worker left out is finished by the other provider',async t=>{
+  for (const missing of ['tests','review']) {
+    const {call} = managedFixture(t), log = [], prompts = []
+    let rounds = 0
+    const result = await call([...managerGoal,'--execute'],seeing(crew({tasks:oneFile,routes:toClaude,log,
+      worker:(id,provider,dir)=>provider === 'claude' ? half(id,provider,dir) : undefined,
+      gut:()=>missing !== 'tests' || ++rounds > 1, review:()=>missing !== 'review' || ++rounds > 1}),prompts))
+    assert.equal(result.result,'success',JSON.stringify(result.stop))
+    assert.deepEqual(log,['one:claude','test_one','one:codex','test_one'],missing)
+    const [task] = result.tasks
+    assert.deepEqual(task.runs.map(run=>[run.provider,run.tier]),[['claude','economic'],['codex','economic']])
+    assert.deepEqual([task.cutOff,result.attempts],[undefined,2])
+    assert.match(prompts.find(text=>text.includes('"problems"')),/stopped before it was done, so parts of the task may be missing/)
+  }
+})
+
+test('a correction that its usage limit cut off does not use up the correction',async t=>{
+  const {call} = managedFixture(t), log = []
+  let turns = 0, reviews = 0
+  const result = await call([...managerGoal,'--execute'],crew({tasks:oneFile,routes:toClaude,log,
+    worker:(id,provider,dir)=>++turns === 2 ? half(id,provider,dir) : undefined, review:()=>++reviews > 2}))
+  assert.equal(result.result,'success',JSON.stringify(result.stop))
+  assert.equal(log.filter(entry=>entry.startsWith('one:')).length,3)
+  assert.notEqual(result.tasks[0].runs[2].provider,result.tasks[0].runs[1].provider)
+})
+
+test('a job stopped by a limit with edits is checked on resume, also one from an older version',async t=>{
+  const {call,local} = managedFixture(t), log = []
+  // No model can review: the edits wait in the worktree.
+  const crowd = crew({tasks:oneFile,routes:toClaude,worker:half})
+  let planned = false
+  const first = await call([...managerGoal,'--execute'],(dir,command,seconds,prompt,detail)=>{
+    if (!isManager(prompt)) return crowd(dir,command,seconds,prompt,detail)
+    if (!planned) { planned = true; return crowd(dir,command,seconds,prompt,detail) }
+    Object.assign(detail,{stderr:'usage limit reached',exitCode:1})
+    return 'failed'
+  })
+  assert.equal(first.result,'blocked')
+  assert.deepEqual(first.tasks[0].cutOff,{provider:'claude'})
+  const path = join(local,'queues',first.id+'.json'), queue = JSON.parse(readFileSync(path,'utf8'))
+  delete queue.results.one.cutOff
+  queue.results.one.worker = {result:'failed',exitCode:1,reason:'quota'}
+  writeFileSync(path,JSON.stringify(queue))
+  const done = await call(['resume',first.id,'--execute'],crew({tasks:oneFile,log}))
+  assert.equal(done.result,'success',JSON.stringify(done.stop))
+  assert.deepEqual(log,['test_one'])
+  assert.ok(!existsSync(join(local,'blocked',first.id)))
+})
+
+test('a play with options starts in a scene that reads them',t=>{
+  const {cwd} = fixture(t)
+  const put = (path,text)=>{ mkdirSync(dirname(join(cwd,path)),{recursive:true}); writeFileSync(join(cwd,path),text) }
+  const holds = (...paths)=>'[gd_scene format=3]\n'+paths.map((path,n)=>`[ext_resource type="X" path="res://${path}" id="${n}"]\n`).join('')
+  put('project.godot','[application]\nrun/main_scene="res://world.tscn"\n[autoload]\nClock="*res://clock.gd"\n[input]\n')
+  put('clock.gd','extends Node\n')
+  put('world.gd','extends Node\n'); put('world.tscn',holds('world.gd'))
+  put('debug/look.gd','var a = OS.get_cmdline_user_args()\nargs.get("area")\nargs.get("hour")\n')
+  put('debug/look.tscn',holds('debug/look.gd')); put('debug/frame.tscn',holds('debug/look.tscn'))
+  put('debug/run.gd','var a = OS.get_cmdline_args()\nargs.get("days")\nargs.get("area")\n'); put('debug/run.tscn',holds('debug/run.gd'))
+  put('addons/x/cli.gd','OS.get_cmdline_args()'); put('addons/x/cli.tscn',holds('addons/x/cli.gd'))
+  const tracked = ['clock.gd','world.gd','world.tscn','debug/look.gd','debug/look.tscn','debug/frame.tscn','debug/run.gd','debug/run.tscn','addons/x/cli.gd','addons/x/cli.tscn']
+  const scenes = optionScenes(cwd,tracked)
+  assert.deepEqual(scenes.map(entry=>entry.scene),['res://debug/look.tscn','res://debug/frame.tscn','res://debug/run.tscn'])
+  const steps = [{shot:true}], events = []
+  const fit = (play,project = {},known = scenes)=>fitPlays({one:{...play,steps}},cwd,known,project,(...event)=>events.push(event)).one?.scene
+  // Only one scene knows "days". Several know "area": the one the project names wins, else none is guessed.
+  assert.equal(fit({args:['--days=3']}),'res://debug/run.tscn')
+  assert.equal(fit({scene:'res://world.tscn',args:['--area=crypt']},{visualHelp:'debug/look.gd'}),'res://debug/look.tscn')
+  assert.equal(fit({args:['--area=crypt']}),undefined)
+  assert.equal(fit({args:['--other=1']}),undefined)
+  assert.deepEqual(events.map(event=>event[1]),['res://debug/run.tscn','res://debug/look.tscn',null,null])
+  // Right already, without options, or with nothing to go by.
+  assert.equal(fit({scene:'res://debug/frame.tscn',args:['--other=1']}),'res://debug/frame.tscn')
+  assert.equal(fit({scene:'res://world.tscn'}),'res://world.tscn')
+  assert.equal(fit({scene:'res://world.tscn',args:['--other=1']},{},[]),'res://world.tscn')
+  put('clock.gd','OS.get_cmdline_user_args()')
+  assert.equal(fit({scene:'res://world.tscn',args:['--other=1']}),'res://world.tscn')
+  assert.equal(events.length,4)
+  assert.deepEqual(playHelp(cwd,{play:true},scenes).optionScenes,scenes.map(entry=>entry.scene))
+  assert.equal(playHelp(cwd,{play:true}).optionScenes,undefined)
+})
+
 test('the manager has the game played and reads what happened',async t=>{
   const f = managedFixture(t), task = {...regression,dependsOn:[]}, prompts = [], runs = []
   writeFileSync(join(f.cwd,'project.godot'),'[application]\nrun/main_scene="res://main.tscn"\n[autoload]\nClock="*res://clock.gd"\n[input]\nmove_right={\n"deadzone": 0.2\n}\n')
@@ -2485,8 +2583,12 @@ test('Claude manages first while the ChatGPT weekly limit is low',async t=>{
   await assert.rejects(start([],{claude:{primary:'mock',minWeeklyPercent:20}}).go(),/Invalid manager configuration/)
 })
 
-test('the weekly limit is found by window length and read from the app server',async t=>{
-  const week = usedPercent=>({usedPercent,windowDurationMins:10080}), hours = {usedPercent:5,windowDurationMins:300}
+test('the limits are found by window length and read from the app server',async t=>{
+  const week = usedPercent=>({usedPercent,windowDurationMins:10080}), hours = {usedPercent:5,windowDurationMins:300,resetsAt:1798756240}
+  const weeklyRemaining = result=>codexLimits(result).week
+  assert.deepEqual(codexLimits({rateLimits:{primary:hours,secondary:week(96)}}),
+    {week:4,short:{remaining:95,minutes:300,resets:'2026-12-31T22:30:40.000Z'}})
+  assert.deepEqual(codexLimits({rateLimits:{secondary:{usedPercent:100,windowDurationMins:300}}}),{week:null,short:{remaining:0,minutes:300,resets:null}})
   assert.equal(weeklyRemaining({rateLimits:{primary:hours,secondary:week(96)}}),4)
   assert.equal(weeklyRemaining({rateLimits:{primary:week(30),secondary:null}}),70)
   assert.equal(weeklyRemaining({rateLimits:{primary:week(104)}}),0)
@@ -2505,10 +2607,10 @@ createInterface({input:process.stdin}).on('line',line => {
 })`)
     return [process.execPath,[path]]
   }
-  assert.equal(await readCodexWeekly(15,server('ok',`say({id:2,result:{rateLimits:{secondary:{usedPercent:81,windowDurationMins:10080}}}})`)),19)
-  assert.equal(await readCodexWeekly(15,server('error',`say({id:2,error:{message:'not logged in'}})`)),null)
-  assert.equal(await readCodexWeekly(1,server('silent','')),null)
-  assert.equal(await readCodexWeekly(5,[join(dir,'missing'),[]]),null)
+  assert.equal((await readCodexLimits(15,server('ok',`say({id:2,result:{rateLimits:{secondary:{usedPercent:81,windowDurationMins:10080}}}})`))).week,19)
+  assert.equal(await readCodexLimits(15,server('error',`say({id:2,error:{message:'not logged in'}})`)),null)
+  assert.equal(await readCodexLimits(1,server('silent','')),null)
+  assert.equal(await readCodexLimits(5,[join(dir,'missing'),[]]),null)
 })
 
 test('work follows the weekly limits that are left',async t=>{
@@ -2550,6 +2652,39 @@ test('work follows the weekly limits that are left',async t=>{
   assert.deepEqual(offline.reads,[])
 })
 
+test('a used-up limit of some hours is shown and gives the work to the other provider until it is renewed',async t=>{
+  const auto = {...managed,claude:{...managed.claude,remainingPercent:'auto',manager:{primary:'mock'}},codex:{...managed.codex,remainingPercent:'auto'}}
+  const soon = new Date(Date.now()+3600000).toISOString(), past = new Date(Date.now()-60000).toISOString()
+  const start = (codex,claude = {week:50,short:{remaining:80,minutes:300,resets:soon}})=>{
+    const f = managedFixture(t), models = []
+    writeFileSync(join(f.local,'config.json'),JSON.stringify(auto))
+    const fake = team({plan:{tasks:[doc],routes:{docs:{provider:'codex',tier:'economic'}}}})
+    const execute = (dir,command,seconds,prompt,detail)=>{
+      if (isManager(prompt)) models.push(modelOf(command))
+      return fake(dir,isManager(prompt) ? [command[0],[...command[1],'read-only']] : command,seconds,prompt,detail)
+    }
+    return {...f,models,go:(...args)=>f.call(args,execute,{},{readWeekly:async provider=>({codex,claude})[provider]})}
+  }
+  const spent = start({week:70,short:{remaining:0,minutes:300,resets:soon}})
+  const done = await spent.go(...managerGoal,'--execute')
+  assert.equal(done.result,'success',JSON.stringify(done.stop))
+  assert.deepEqual([spent.models,done.tasks[0].runs[0].provider],[['mock','mock'],'claude'])
+  const [event] = spent.events.filter(e=>e.phase === 'limits')
+  assert.deepEqual([event.limits,event.short.codex.remaining],[{claude:50,codex:70},0])
+  assert.match(progressLine(event,'tr'),/ChatGPT %70\. Claude, 5 saatlik limit: %80\. ChatGPT, 5 saatlik limit: %0, yenilenme \d\d:\d\d$/)
+  const report = await spent.go('quota')
+  assert.deepEqual(report.providers.map(p=>[p.remainingPercent,p.shortLimit.remaining,p.blockers]),[[50,80,[]],[70,0,['short-limit']]])
+  assert.equal(report.routes.standard,'claude')
+  assert.match(readableText(report,'tr'),/ChatGPT +%70  \(5 saatlik limit: %0, yenilenme \d\d:\d\d; iş almıyor: kısa süreli limit doldu\)/)
+  // Renewed since it was read, or nearly used up: work goes on.
+  for (const short of [{remaining:0,minutes:300,resets:past},{remaining:1,minutes:300,resets:soon},null])
+    assert.deepEqual((await start({week:70,short}).go('quota')).providers[1].blockers,[])
+  // Both used up: nothing starts, and the message names quota.
+  const none = start({week:70,short:{remaining:0,minutes:300,resets:null}},{week:50,short:{remaining:0,minutes:300,resets:soon}})
+  await assert.rejects(none.go(...managerGoal,'--execute'),/No eligible/)
+  assert.deepEqual((await none.go('quota')).routes,{economic:null,standard:null,powerful:null})
+})
+
 test('a provider may run ahead of the other in proportion to its limit',async t=>{
   const {routeTask} = await import('./plan.mjs')
   const dir = mkdtempSync(join(tmpdir(),'share-'))
@@ -2567,19 +2702,23 @@ test('a provider may run ahead of the other in proportion to its limit',async t=
   for (const bad of [-1,101,'50','full']) assert.throws(()=>used(bad,50),/Invalid remainingPercent/)
 })
 
-test('the Claude weekly limit is read from the /usage reply only',async t=>{
+test('the Claude limits are read from the /usage reply only',async t=>{
   const reply = (result,extra)=>JSON.stringify({type:'result',is_error:false,result,...extra})
   const text = 'Current session: 11% used\n\nCurrent week (all models): 48% used · day 7 of 7\nCurrent week (Opus): 90% used'
-  assert.equal(claudeWeekly(reply(text)),52)
-  assert.equal(claudeWeekly(reply('Current week (all models): 100% used')),0)
-  for (const unreadable of ['','text',reply('Unknown command: /usage'),reply(undefined),reply(text,{is_error:true}),reply('Current session: 11% used')])
-    assert.equal(claudeWeekly(unreadable),null)
+  assert.deepEqual(claudeLimits(reply(text)),{week:52,short:{remaining:89,minutes:300,resets:null}})
+  assert.deepEqual(claudeLimits(reply('Current week (all models): 100% used')),{week:0,short:null})
+  for (const [shown,hour,minute] of [['1am',1,0],['12:30pm',12,30],['12am',0,0]])
+    assert.equal(claudeLimits(reply(`Current session: 100% used · 3h 26m of 5h · resets Jan 1, 2027, ${shown} (Europe/Istanbul)`)).short.resets,
+      new Date(2027,0,1,hour,minute).toISOString())
+  assert.equal(claudeLimits(reply('Current session: 11% used')).week,null)
+  for (const unreadable of ['','text',reply('Unknown command: /usage'),reply(undefined),reply(text,{is_error:true})])
+    assert.equal(claudeLimits(unreadable),null)
   const dir = mkdtempSync(join(tmpdir(),'usage-'))
   t.after(()=>rmSync(dir,{recursive:true,force:true}))
   const path = join(dir,'cli.mjs')
   writeFileSync(path,`let s = ''; process.stdin.on('data',d => s += d).on('end',() => console.log(s === '/usage' ? ${JSON.stringify(reply(text))} : '{}'))`)
-  assert.equal(await readClaudeWeekly(15,[process.execPath,[path]]),52)
-  assert.equal(await readClaudeWeekly(5,[join(dir,'missing'),[]]),null)
+  assert.equal((await readClaudeLimits(15,[process.execPath,[path]])).week,52)
+  assert.equal(await readClaudeLimits(5,[join(dir,'missing'),[]]),null)
 })
 
 test('a worker keeps its edit tools and a read-only Claude has none',()=>{

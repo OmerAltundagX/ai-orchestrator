@@ -1,6 +1,6 @@
 import { check } from './plan.mjs'
 import { shortId } from './queues.mjs'
-import { texts } from './summary.mjs'
+import { resetTime, texts } from './summary.mjs'
 
 // Text for people at a terminal: help, errors and the reports that are not about one queue's result.
 // Scripts, pipes and --json keep getting the JSON report.
@@ -42,10 +42,11 @@ const languages = {
       gut:'GUT is not installed in the project.', bash:'Git Bash was not found. The screenshot script needs it.', visual:'The screenshot script was not found.',
       claude:'The Claude CLI was not found.', codex:'The Codex CLI was not found.', scheduling:'No model can take work. See quota.'},
     quota:{title:'Weekly limit left', left:value => value === null ? 'unknown' : `${value}%`, manual:'set by hand', noUse:'gets no work',
+      short:(hours, left, resets) => `${hours}-hour limit: ${left}%${resets ? `, resets at ${resets}` : ''}`,
       routes:'Who gets the tasks', manager:'Manager', nobody:'nobody', tokens:'Average tokens per call', call:(input, output, calls) => `${input} in, ${output} out (${calls}x)`},
     tier:{economic:'easy', standard:'normal', powerful:'hard'},
     blocker:{'worker-paused':'paused by you', 'subscription-unverified':'subscription not confirmed in settings', 'overage-not-disabled':'paid overage not confirmed as off',
-      'environment-override':'an API key or routing variable is set', paused:'limit used up', 'no-worker-tier':'no model in settings'},
+      'environment-override':'an API key or routing variable is set', paused:'limit used up', 'short-limit':'short limit used up', 'no-worker-tier':'no model in settings'},
     purpose:{worker:'task', correction:'correction', 'manager-plan':'plan', 'manager-review':'review', planner:'plan'},
     workers:{title:'How the models did', row:(done, all, minutes) => `${done} of ${all} done${minutes === null ? '' : `, ${minutes} min on average`}`, none:'No finished attempts yet.'},
     category:{validation:'tests only', docs:'docs', tests:'tests', game:'game'},
@@ -57,7 +58,7 @@ const languages = {
     reason:{'review-findings':'The automatic check found a problem in the change.', 'error-markers':'Godot printed errors while importing.', 'process-failed':'Godot stopped with an error.',
       'missing-or-incomplete-scan':'The Godot import output could not be read to the end.', 'incomplete-or-unverified':'The worker did not finish, or its answer could not be read.',
       'unexpected-changes':'Files changed that should not have.', 'correction-unchanged':'The correction changed nothing.', 'review-rejected':'The manager rejected the change.',
-      'manager-failed':'The manager could not run.', quota:'The weekly limit is used up.', auth:'Sign-in failed.', model:'The model is not available.', launch:'The AI program could not start.',
+      'manager-failed':'The manager could not run.', quota:'A usage limit is used up, the weekly one or the one of some hours. See quota.', auth:'Sign-in failed.', model:'The model is not available.', launch:'The AI program could not start.',
       timeout:'Time ran out.', 'context-limit':'The task was too big for the model.', 'worker-failed':'The worker stopped with an error.', failed:'Tests failed.', unverified:'The test result could not be read.', success:'Not all tests ran.'},
     tool:{gut:'Tests', import:'Godot import', visual:'Screenshot script', success:'passed', failed:'failed', 'launch-error':'could not start', timeout:'ran out of time',
       took:seconds => `${seconds} s`, preview:'Nothing has run yet. Add --execute to run it.'},
@@ -96,10 +97,11 @@ const languages = {
       gut:'Projede GUT kurulu değil.', bash:'Git Bash bulunamadı. Ekran görüntüsü betiği için gerekli.', visual:'Ekran görüntüsü betiği bulunamadı.',
       claude:'Claude programı bulunamadı.', codex:'Codex programı bulunamadı.', scheduling:'İş alabilecek model yok. quota komutuna bak.'},
     quota:{title:'Kalan haftalık limit', left:value => value === null ? 'bilinmiyor' : `%${value}`, manual:'elle yazılmış', noUse:'iş almıyor',
+      short:(hours, left, resets) => `${hours} saatlik limit: %${left}${resets ? `, yenilenme ${resets}` : ''}`,
       routes:'Görevleri kim alıyor', manager:'Yönetici', nobody:'kimse', tokens:'Bir çağrının ortalama tokenı', call:(input, output, calls) => `${input} giriş, ${output} çıkış (${calls} çağrı)`},
     tier:{economic:'kolay', standard:'normal', powerful:'zor'},
     blocker:{'worker-paused':'sen durdurdun', 'subscription-unverified':'abonelik ayarlarda doğrulanmamış', 'overage-not-disabled':'ücretli aşımın kapalı olduğu doğrulanmamış',
-      'environment-override':'bir API anahtarı ya da yönlendirme değişkeni tanımlı', paused:'limit bitti', 'no-worker-tier':'ayarlarda model yok'},
+      'environment-override':'bir API anahtarı ya da yönlendirme değişkeni tanımlı', paused:'limit bitti', 'short-limit':'kısa süreli limit doldu', 'no-worker-tier':'ayarlarda model yok'},
     purpose:{worker:'görev', correction:'düzeltme', 'manager-plan':'plan', 'manager-review':'inceleme', planner:'plan'},
     workers:{title:'Modellerin başarısı', row:(done, all, minutes) => `${done}/${all} bitti${minutes === null ? '' : `, ortalama ${minutes} dk`}`, none:'Henüz bitmiş deneme yok.'},
     category:{validation:'yalnızca test', docs:'belge', tests:'test', game:'oyun'},
@@ -111,7 +113,7 @@ const languages = {
     reason:{'review-findings':'Otomatik kontrol değişiklikte bir sorun buldu.', 'error-markers':'Godot içe aktarırken hata yazdı.', 'process-failed':'Godot hatayla kapandı.',
       'missing-or-incomplete-scan':'Godot içe aktarma çıktısı sonuna kadar okunamadı.', 'incomplete-or-unverified':'İşçi görevi bitirmedi ya da yanıtı okunamadı.',
       'unexpected-changes':'Değişmemesi gereken dosyalar değişti.', 'correction-unchanged':'Düzeltme hiçbir şeyi değiştirmedi.', 'review-rejected':'Yönetici değişikliği reddetti.',
-      'manager-failed':'Yönetici çalışamadı.', quota:'Haftalık limit bitti.', auth:'Oturum açılamadı.', model:'Model kullanılamıyor.', launch:'Yapay zekâ programı başlatılamadı.',
+      'manager-failed':'Yönetici çalışamadı.', quota:'Kullanım limiti doldu, haftalık ya da kısa süreli. quota komutuna bak.', auth:'Oturum açılamadı.', model:'Model kullanılamıyor.', launch:'Yapay zekâ programı başlatılamadı.',
       timeout:'Süre doldu.', 'context-limit':'Görev model için fazla büyüktü.', 'worker-failed':'İşçi hatayla durdu.', failed:'Testler geçmedi.', unverified:'Test sonucu okunamadı.', success:'Testlerin hepsi çalışmadı.'},
     tool:{gut:'Testler', import:'Godot içe aktarması', visual:'Ekran görüntüsü betiği', success:'geçti', failed:'geçmedi', 'launch-error':'başlatılamadı', timeout:'süresi doldu',
       took:seconds => `${seconds} sn`, preview:'Henüz çalışmadı. Çalıştırmak için --execute ekle.'},
@@ -211,10 +213,11 @@ function healthText(report, t) {
   return lines.join('\n')
 }
 
-function limitLines(report, t) {
+function limitLines(report, t, locale) {
   const lines = [t.quota.title]
   for (const row of report.providers) {
     const facts = [...(row.remainingSource === 'manual' && row.remainingPercent !== null ? [t.quota.manual] : []),
+      ...(row.shortLimit ? [t.quota.short(Math.round(row.shortLimit.minutes / 60), row.shortLimit.remaining, resetTime(row.shortLimit.resets, locale))] : []),
       ...(row.blockers.length ? [`${t.quota.noUse}: ${row.blockers.map(name => t.blocker[name] ?? name).join(', ')}`] : [])]
     lines.push(`  ${names[row.provider].padEnd(8)} ${t.quota.left(row.remainingPercent)}${facts.length ? `  (${facts.join('; ')})` : ''}`)
   }
@@ -222,7 +225,7 @@ function limitLines(report, t) {
 }
 
 function quotaText(report, t, locale) {
-  const lines = [...limitLines(report, t), `${t.quota.manager}: ${report.manager.eligible[0] ?? t.quota.nobody}`]
+  const lines = [...limitLines(report, t, locale), `${t.quota.manager}: ${report.manager.eligible[0] ?? t.quota.nobody}`]
   if (report.tokens.length) lines.push('', t.quota.tokens, ...report.tokens.slice(0, 8).map(row => `  ${row.model}, ${t.purpose[row.purpose] ?? row.purpose}: ` +
     t.quota.call(row.averageInput.toLocaleString(locale), row.averageOutput.toLocaleString(locale), row.calls)))
   return lines.join('\n')
@@ -231,7 +234,7 @@ function quotaText(report, t, locale) {
 function workersText(report, t, locale) {
   const rows = report.performance.toSorted((a, b) => b.attempts - a.attempts).map(row => `  ${row.model}, ${t.category[row.category] ?? row.category}: ` +
     t.workers.row(row.done, row.attempts, row.averageMs === null ? null : (row.averageMs / 60000).toLocaleString(locale, {maximumFractionDigits:1})))
-  return [...limitLines(report, t), '', t.workers.title, ...(rows.length ? rows : [`  ${t.workers.none}`])].join('\n')
+  return [...limitLines(report, t, locale), '', t.workers.title, ...(rows.length ? rows : [`  ${t.workers.none}`])].join('\n')
 }
 
 function historyText(report, t, shared, limit = 15) {

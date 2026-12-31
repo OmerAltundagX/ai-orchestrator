@@ -91,15 +91,22 @@ export function remainingOf(account) {
   return remaining
 }
 
+// One reading of a provider's limits, {week, short}. A plain number is the week alone, null an unreadable limit.
+export const limitsOf = reading => reading !== null && typeof reading === 'object' ? {week:reading.week ?? null, short:reading.short ?? null}
+  : {week:reading ?? null, short:null}
+
+// The limit of some hours is used up and has not been renewed since it was read. The week may have plenty left.
+export const shortSpent = short => short?.remaining === 0 && !(Date.parse(short.resets) <= Date.now())
+
 // Current readings for the providers set to "auto"; null where the limit could not be read.
 export async function readLimits(config, read) {
   const auto = providers.filter(provider => config[provider]?.remainingPercent === 'auto')
-  return Object.fromEntries(await Promise.all(auto.map(async provider => [provider, await read(provider)])))
+  return Object.fromEntries(await Promise.all(auto.map(async provider => [provider, limitsOf(await read(provider))])))
 }
 
 export function applyLimits(config, limits) {
   const applied = {...config}
-  for (const [provider, remainingPercent] of Object.entries(limits)) applied[provider] = {...config[provider], remainingPercent}
+  for (const [provider, {week, short}] of Object.entries(limits)) applied[provider] = {...config[provider], remainingPercent:week, shortLimit:short}
   return applied
 }
 
@@ -146,7 +153,7 @@ export function plan(task, config, history, override, env = process.env, planner
     if (billingEnv[provider].some(name => env[name]) || p.paidOverageEnabled !== false) continue
     const model = planner ? p.goalPlanner?.[tier] : p[tier]
     if (planner) check(model == null || p.available.includes(model), 'Planner model missing from verified CLI list')
-    if (p.subscriptionVerified !== true || !model || remaining === 0) continue
+    if (p.subscriptionVerified !== true || !model || remaining === 0 || shortSpent(p.shortLimit)) continue
     const used = history.filter(row => row.provider === provider)
       .reduce((sum, row) => sum + row.estimatedUnits, 0)
     check(Number.isSafeInteger(used) && used >= 0)
@@ -168,7 +175,7 @@ export function providerUnits(history) {
 
 // The manager runs on Codex, from codex.manager.primary, then codex.manager.fallback. Claude takes
 // over from claude.manager when no Codex manager can run. Worker pause markers do not apply;
-// billing overrides, unverified accounts and a zero quota do. With codex.manager.minWeeklyPercent,
+// billing overrides, unverified accounts, a zero quota and a used-up limit of some hours do. With codex.manager.minWeeklyPercent,
 // askManager puts Claude first while less than that share of the ChatGPT weekly limit is left.
 export function managerModels(config, env = process.env) {
   const models = []
@@ -183,7 +190,7 @@ export function managerModels(config, env = process.env) {
     const named = [...new Set([m?.primary, m?.fallback].filter(model => model != null))]
     check(named.every(model => Array.isArray(p.available) && p.available.includes(model)),
       'Manager model missing from verified CLI list')
-    if (!named.length || p.subscriptionVerified !== true || p.paidOverageEnabled !== false || p.remainingPercent === 0 ||
+    if (!named.length || p.subscriptionVerified !== true || p.paidOverageEnabled !== false || p.remainingPercent === 0 || shortSpent(p.shortLimit) ||
       billingEnv[provider].some(name => env[name])) continue
     models.push(...named.map(model => ({provider, model})))
   }

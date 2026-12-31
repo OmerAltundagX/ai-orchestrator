@@ -12,11 +12,11 @@ import { reviewChanges } from './review.mjs'
 import { plannerPrompt, taskId, validatePlan } from './goal-plan.mjs'
 import { parseReply, sanitize } from './sanitize.mjs'
 import { runAi } from './usage.mjs'
-import { readWeeklyLimit, validation, worker } from './process.mjs'
+import { readProviderLimits, validation, worker } from './process.mjs'
 import { toolsFor } from './project.mjs'
 import { shotOptions, takeShots } from './visual.mjs'
 import { addLesson, lessonsFor } from './lessons.mjs'
-import { playHelp, playThrough } from './play.mjs'
+import { fitPlays, optionScenes, playHelp, playThrough } from './play.mjs'
 import { reopen, restoreAside } from './retry.mjs'
 import { removeLeftovers } from './clean.mjs'
 import { independent, maxParallelTasks, memoryPerWorker, openAhead } from './ahead.mjs'
@@ -452,7 +452,7 @@ export async function goalCommand(options) {
 
 async function runGoal({action, arg, values, project, findProject = () => project, local, execute, env,
   gitRun = gitCommand, gitLater = gitRun === gitCommand ? gitBackground : async (...args) => gitRun(...args), slot = 1,
-  readWeekly = readWeeklyLimit, freeMemory = freemem, progress = event => console.error(JSON.stringify(event))}, opened) {
+  readWeekly = readProviderLimits, freeMemory = freemem, progress = event => console.error(JSON.stringify(event))}, opened) {
   let root = project.root
   check(values.tier === undefined && !values.approve, 'Use --approve-task ID on an executing resume')
   const direct = action === 'submit'
@@ -512,7 +512,13 @@ async function runGoal({action, arg, values, project, findProject = () => projec
   let limits = {}
   const refreshLimits = async () => {
     const latest = await readLimits(configured, readWeekly)
-    if (JSON.stringify(latest) !== JSON.stringify(limits)) progress({phase:'limits', limits:latest})
+    // The renewal time alone may move with every reading.
+    const shown = readings => JSON.stringify(Object.entries(readings).map(([provider, {week, short}]) => [provider, week, short?.remaining]))
+    if (shown(latest) !== shown(limits)) {
+      const pick = key => Object.fromEntries(Object.entries(latest).filter(([, reading]) => key === 'week' || reading[key]).map(([provider, reading]) => [provider, reading[key]]))
+      const short = pick('short')
+      progress({phase:'limits', limits:pick('week'), ...(Object.keys(short).length ? {short} : {})})
+    }
     limits = latest
     settings.config = applyLimits(configured, limits)
   }
@@ -587,6 +593,7 @@ async function runGoal({action, arg, values, project, findProject = () => projec
         let decided = scout && settings.config.quickJobs === true ? quickPlan(arg, scout, found.provider, project) : null
         if (decided) try { decided = readManagerPlan(decided, maxTasks, arg, project, maxStoredChecks) } catch { decided = null }
         if (decided) progress({phase:'quick', files:decided.tasks[0].files.length})
+        const scenes = project.play ? optionScenes(source, tracked) : []
         let context
         if (scout) {
           managed.scout = scout
@@ -599,10 +606,11 @@ async function runGoal({action, arg, values, project, findProject = () => projec
           const reply = await askManager({settings, execute, cwd:source, purpose:'plan', id, progress, spend, bare:Boolean(scout),
             prompt:managerPlanPrompt(arg, maxTasks, context, {root:source, log:settings.log, config:settings.config,
               together:together > 1, shots:shotOptions(source, project), lessons:lessonsFor(local, project.name),
-              play:playHelp(source, project)})})
+              play:playHelp(source, project, scenes)})})
           try { decided = readManagerPlan(reply.reply, maxTasks, arg, project) }
           catch (error) { throw Error(error.message + (reply.reply === undefined ? '. Response: ' + reply.sample : '')) }
         }
+        decided.plays = fitPlays(decided.plays, source, scenes, project, (task, scene) => progress({phase:'play-moved', task, scene}))
         tasks = decided.tasks
         Object.assign(managed, {routes:decided.routes, approvals:decided.approvals,
           ...(Object.keys(decided.visuals).length ? {visuals:decided.visuals} : {}),
@@ -724,11 +732,12 @@ async function runGoal({action, arg, values, project, findProject = () => projec
       let ready = recheck ? inspectEdits(gitRun, cwd, task, true).length > 0 : false
       check(ready || info || !task.files.length, 'No eligible worker')
       let earlier = ready ? previous.rejected : undefined
+      const cutOff = ready ? previous.cutOff : undefined
       for (const path of task.files) safeFile(cwd, path, true)
       safeFile(cwd, 'project.godot')
       for (const path of ['AGENTS.md','CLAUDE.md']) safeFile(cwd, path, true)
       queue.attempts++
-      result = {status:'running', attempts:(previous?.attempts ?? 0) + 1, tests:[], ...(previous?.retry ? {retry:true} : {})}
+      result = {status:'running', attempts:(previous?.attempts ?? 0) + 1, tests:[], ...(previous?.retry ? {retry:true} : {}), ...(cutOff ? {cutOff} : {})}
       result.runs = [...(previous?.runs ?? []), {started:new Date().toISOString(),
         provider:(!ready && info?.provider) || 'validation', ...(ready ? {} : {model:info?.model, tier:info?.tier}), status:'running',
         ...(!ready && info?.route ? {route:info.route} : {})}]
@@ -764,7 +773,7 @@ async function runGoal({action, arg, values, project, findProject = () => projec
       const again = (next, phase, why) => {
         info = next
         Object.assign(result.runs.at(-1), {status:'failed', finished:new Date().toISOString()})
-        for (const key of ['managerReview', 'shots', 'play', 'review', 'import', 'worker', 'summary']) delete result[key]
+        for (const key of ['managerReview', 'shots', 'play', 'review', 'import', 'worker', 'summary', 'cutOff']) delete result[key]
         result.tests = []
         result.attempts++
         queue.attempts++
@@ -782,12 +791,13 @@ async function runGoal({action, arg, values, project, findProject = () => projec
         if (ok || !queue.managed?.scout || info?.tier !== 'economic') return settle(ok, message)
         throw Object.assign(fixable('worker', message, [why, correction?.feedback].filter(Boolean).join(' || ')), {up:true, aside:true})
       }
-      const allowed = source => queue.managed?.scout ? rounds[source] < {checks:3, manager:1}[source] : !correction
+      let spare = false   // a correction that its usage limit cut off does not count
+      const allowed = source => spare || (queue.managed?.scout ? rounds[source] < {checks:3, manager:1}[source] : !correction)
       for (;;) {
         try {
           if (ready) {
             ready = false
-            result.summary = previous.summary ?? 'Edits of an earlier attempt'
+            result.summary = result.cutOff ? 'Stopped by a usage limit before it reported' : previous.summary ?? 'Edits of an earlier attempt'
             // Unchanged since the manager rejected them: no need to ask again before correcting.
             const edited = inspectEdits(gitRun, cwd, task, true)
             if (earlier && same(earlier.files, edited) && same(earlier.hashes, fingerprint(cwd, edited)))
@@ -871,6 +881,23 @@ async function runGoal({action, arg, values, project, findProject = () => projec
           break
         } catch (error) {
           const other = {claude:'codex', codex:'claude'}[info?.provider]
+          // Its usage limit stopped the worker after it had edited files. Nothing is written twice: the tests and
+          // the review look at what is there, and what is missing becomes a correction for the other provider.
+          if (queue.managed && workerResult === 'failed' && result.worker?.reason === 'quota') {
+            verifyRepository(gitRun, cwd, queue.branch, queue.head, root)
+            const edited = inspectEdits(gitRun, cwd, task, true)
+            if (edited.length && !(same(edited, correction?.files ?? []) && same(fingerprint(cwd, edited), correction?.hashes ?? []))) {
+              down.add(info.provider)
+              result.cutOff = {provider:info.provider}
+              delete result.worker
+              spare = Boolean(correction)
+              earlier = workerResult = undefined
+              ready = true
+              save()
+              progress({phase:'cut-off', id, task:task.id, provider:info.provider, files:edited})
+              continue
+            }
+          }
           // The worker could not run and left no edits of its own: let the other provider do it.
           if (queue.managed && ['failed', 'launch-error'].includes(workerResult) && !down.has(other) && queue.attempts < queue.maxAttempts) {
             verifyRepository(gitRun, cwd, queue.branch, queue.head, root)
@@ -892,9 +919,11 @@ async function runGoal({action, arg, values, project, findProject = () => projec
           verifyRepository(gitRun, cwd, queue.branch, queue.head, root)
           const edited = inspectEdits(gitRun, cwd, task, true)
           const reason = cleanSummary(error.message, [root, cwd])
-          correction = {feedback:error.feedback, reason, files:edited, hashes:fingerprint(cwd, edited)}
+          correction = {feedback:(result.cutOff ? 'An earlier worker was stopped before it was done, so parts of the task may be missing. Finish them too. ' : '') + error.feedback,
+            reason, files:edited, hashes:fingerprint(cwd, edited)}
           rounds[source] = error.up ? 3 : rounds[source] + 1
-          const stay = queue.managed.scout && source === 'checks' && rounds.checks < 3
+          spare = false
+          const stay = result.cutOff || (queue.managed.scout && source === 'checks' && rounds.checks < 3)
           // One tier up where the cap allows it: the cheaper model has just missed something.
           let next
           try { next = routeTask(task, {...settings, down:[...down]}, {provider:info.provider, reason:'correction',

@@ -115,7 +115,7 @@ Run each as `node cli.mjs <command>`. For `<queue-id>` the first 4 or more chara
 - Task, worker and manager budgets cap every run. Change them with `--max-tasks`, `--max-attempts` and `--max-manager-calls`.
 - Workers cannot edit `addons`, `assets`, `project.godot` or agent instructions. Deleting, publishing, installing and merging stay manual.
 - The manager can approve high-risk tasks. Any it does not approve wait for you.
-- `quota` shows the real token counts of past calls. With `"remainingPercent": "auto"` it also shows how much of each weekly limit is left, and work is shared out accordingly.
+- `quota` shows the real token counts of past calls. With `"remainingPercent": "auto"` it also shows how much is left of each weekly limit and of the limit of a few hours, and work is shared out accordingly.
 - Task text and file excerpts are sent to the AI providers. Files that look like they hold secrets are left out, but keep secrets out of goals and tracked files.
 
 ## More

@@ -1,7 +1,7 @@
 ﻿import { existsSync, readFileSync, statSync } from 'node:fs'
 import { toolsFor } from './project.mjs'
 import { join } from 'node:path'
-import { applyLimits, check, plan, recentAttempts, remainingOf, billingEnv, workerConfig, managerModels } from './plan.mjs'
+import { applyLimits, check, plan, shortSpent, recentAttempts, remainingOf, billingEnv, workerConfig, managerModels } from './plan.mjs'
 import { bashPath, godotPath, worker } from './process.mjs'
 import { lockState } from './lock.mjs'
 import { usesLfs } from './worktree.mjs'
@@ -30,11 +30,13 @@ export function quota(local, env, limits = {}) {
     if (account.paidOverageEnabled !== false) blockers.push('overage-not-disabled')
     if (billingEnv[provider].some(key=>env[key])) blockers.push('environment-override')
     if (remaining === 0) blockers.push('paused')
+    if (shortSpent(account.shortLimit)) blockers.push('short-limit')
     const enabled = tiers.filter(t=>account[t] != null)
     if (!enabled.length) blockers.push('no-worker-tier')
     const used = attempts.filter(row=>row.provider === provider)
     return {provider,remainingPercent:remaining,
-      remainingSource:configured[provider].remainingPercent === 'auto' ? 'live' : 'manual', blockers, configuredTiers:enabled,
+      remainingSource:configured[provider].remainingPercent === 'auto' ? 'live' : 'manual',
+      ...(account.shortLimit ? {shortLimit:account.shortLimit} : {}), blockers, configuredTiers:enabled,
       workerAttempts:used.filter(row=>row.action === 'task').length,
       planners:used.filter(row=>row.action === 'planner').length,
       managers:used.filter(row=>row.action === 'manager').length,
@@ -54,7 +56,7 @@ export function quota(local, env, limits = {}) {
   try { log = readFileSync(join(local,'history.jsonl'),'utf8').split('\n').filter(Boolean).map(line=>JSON.parse(line)) }
   catch (error) { if (error.code !== 'ENOENT') throw error }
   return {action:'quota',dryRun:true,window:40,attempts:attempts.length,providers:rows,routes,manager,tokens:measured(log),
-    note:'remainingPercent is the weekly limit left (live) or a manual snapshot. Null means unknown. Units estimate CLI workload; tokens are averages per call reported by the CLIs (input includes cached). Both exclude interactive Codex manager usage.'}
+    note:'remainingPercent is the weekly limit left (live) or a manual snapshot. shortLimit is the live limit of some hours, which can run out first. Null means unknown. Units estimate CLI workload; tokens are averages per call reported by the CLIs (input includes cached). Both exclude interactive Codex manager usage.'}
 }
 
 export function health(project, local, env, {gitRun=gitCommand, isFile=path=>statSync(path).isFile()}={}) {
@@ -108,7 +110,7 @@ const hints = {
 }
 
 const workerHints = {
-  quota:'Check the manual quota snapshot and wait for reset.',
+  quota:'Run quota to see which limit is used up and when it resets.',
   auth:'Verify subscription sign-in and overage settings.',
   model:'Check verified model IDs for the selected tier.',
   launch:'Inspect the worker installation with health.',
