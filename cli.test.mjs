@@ -22,7 +22,9 @@ import { playHelp, playThrough, readPlay } from './play.mjs'
 import { readManagerPlan, readReview } from './manager.mjs'
 import { codeAt, quickPlan, readScout, scoutModels, untouched, validScout } from './scout.mjs'
 import { scanGodotOutput, stopChildren, validation, watchChildren, run, worker, weeklyRemaining, readCodexWeekly, claudeWeekly, readClaudeWeekly } from './process.mjs'
-import { gitCommand, createWorktree, setAside } from './worktree.mjs'
+import { gitBackground, gitCommand, createWorktree, setAside } from './worktree.mjs'
+import { prepareWorktree } from './prepare.mjs'
+import { turns } from './turns.mjs'
 import { readShots, shotOptions, takeShots } from './visual.mjs'
 import { findQueue } from './queues.mjs'
 import { commands, errorText, optionNames, readableKeys, readableText } from './readable.mjs'
@@ -529,7 +531,7 @@ test('missing context stops at Luna; complexity escalates once; failures say why
   assert.equal(failureReason('failed',{stderr:'boom'}).kind,'worker-failed')
 })
 
-test('Windows Git LFS worktree creation: ordered, offline, hook-isolated',t=>{
+test('Windows Git LFS worktree creation: ordered, offline, hook-isolated',async t=>{
   const base = mkdtempSync(join(tmpdir(),'inn Test User-'))
   t.after(()=>rmSync(base,{recursive:true,force:true}))
   const tree = join(base,'worktrees','11111111-1111-1111-1111-111111111111')
@@ -546,19 +548,23 @@ test('Windows Git LFS worktree creation: ordered, offline, hook-isolated',t=>{
     if (args[0]==='rev-parse') return args.includes('--show-toplevel')?tree+'\n':args.includes('--git-common-dir')?base+'\n':head+'\n'
     return ''
   }
-  createWorktree(fake,base,tree,'ai-goal/x',head)
+  const make = (run = fake)=>{
+    createWorktree(run,base,tree,'ai-goal/x',head)
+    return prepareWorktree({cwd:tree,root:base,local:base,project:{name:'x'},base:head,tracked:[],tools:{},gitRun:run,gitLater:async (...args)=>run(...args)}).done
+  }
+  assert.deepEqual(await make(),{generated:false,cold:false})
   assert.deepEqual(calls[0],[base,['worktree','add','-b','ai-goal/x','--',tree,head]])
-  assert.deepEqual(calls[1],[tree,['lfs','checkout']])
+  assert.deepEqual(calls.at(-2),[tree,['lfs','checkout']])
   assert.ok(calls.every(([,args])=>!['push','fetch','pull','clone'].includes(args[0])&&!(args[0]==='lfs'&&args[1]!=='checkout')))
   assert.ok(calls.at(-1)[1].includes('status'))
   lfs = false
   calls.length = 0
   rmSync(tree,{recursive:true,force:true})
-  createWorktree(fake,base,tree,'ai-goal/x',head)
+  await make()
   assert.ok(!calls.some(([,args])=>args[0]==='lfs'),'repositories without LFS skip the checkout')
   rmSync(tree,{recursive:true,force:true})
   const dirty = (dir,args)=>args[0]==='status'?' M a.md\0':fake(dir,args)
-  assert.throws(()=>createWorktree(dirty,base,tree,'ai-goal/x',head),/dirty/)
+  await assert.rejects(make(dirty),/dirty/)
   // gitCommand: LFS smudge off, inherited GIT_* removed, hooks redirected to an empty temp dir.
   let seen
   const spawn = (exe,args,opts)=>{ seen={exe,args,opts}; return {status:0,stdout:'ok'} }
@@ -572,6 +578,133 @@ test('Windows Git LFS worktree creation: ordered, offline, hook-isolated',t=>{
   assert.ok(hooks.startsWith('core.hooksPath=')&&!hooks.includes('\\'))
   assert.ok(seen.opts.windowsHide&&seen.args.slice(-2).join(' ')==='lfs checkout')
   assert.throws(()=>gitCommand(base,['status'],()=>({status:1}),{}),/failed/)
+})
+
+test('a slow Git command runs in the background with the same isolation',async t=>{
+  const {cwd,git} = fixture(t)
+  mkdirSync(join(cwd,'hooks')); writeFileSync(join(cwd,'hooks','post-checkout'),'#!/bin/sh\necho ran > hook-ran\n',{mode:0o755})
+  git(['config','core.hooksPath','hooks'])
+  writeFileSync(join(cwd,'README.md'),'changed\n')
+  let ticks = 0
+  const timer = setInterval(()=>ticks++,1)
+  await gitBackground(cwd,['checkout','-q','-b','other'])
+  clearInterval(timer)
+  assert.ok(ticks > 0)
+  assert.equal(git(['branch','--show-current']).trim(),'other')
+  assert.equal(existsSync(join(cwd,'hook-ran')),false)
+  await assert.rejects(gitBackground(cwd,['checkout','nowhere']),/Git checkout failed/)
+})
+
+test('turns keep to the limit and the order, also after a failure',async()=>{
+  const turn = turns(2), log = []
+  let running = 0, most = 0
+  const job = n=>turn(async()=>{
+    log.push(n); most = Math.max(most,++running)
+    await new Promise(resolve=>setTimeout(resolve,5))
+    running--
+    if (n === 1) throw Error('broken')
+    return n
+  })
+  const ended = await Promise.allSettled([1,2,3,4,5].map(job))
+  assert.deepEqual(ended.map(x=>x.value),[undefined,2,3,4,5])
+  assert.deepEqual([log,most,running],[[1,2,3,4,5],2,0])
+})
+
+// A project with an imported asset. `importing(dir, detail)` stands for Godot; the log says what ran when.
+function assetFixture(t) {
+  const f = managedFixture(t), log = []
+  writeFileSync(join(f.local,'config.json'),JSON.stringify({...managed,godot:process.execPath}))   // a file that exists
+  mkdirSync(join(f.cwd,'art')); writeFileSync(join(f.cwd,'art','a.png'),'a'); writeFileSync(join(f.cwd,'art','a.png.import'),'v1')
+  f.git(['add','.']); f.git(['commit','-qm','Art'])
+  const imported = dir=>join(dir,'.godot','imported')
+  const state = {importing:(dir,detail)=>{
+    mkdirSync(imported(dir),{recursive:true})
+    writeFileSync(join(imported(dir),'a.ctex'),'imported')
+    Object.assign(detail,{exitCode:0,stdout:'',godotImportScan:{complete:true,errors:[]}})
+    return 'success'
+  }}
+  const run = tasks=>{
+    const others = team({plan:{tasks}})
+    return f.call([...managerGoal,'--execute'],async (dir,command,seconds,prompt,detail)=>{
+      if (!command[1].includes('--import')) {
+        const kind = isManager(prompt) ? prompt.includes('reviewing one worker change') ? 'review' : 'plan' : prompt ? 'worker' : 'gut'
+        log.push(kind)
+        if (kind === 'plan') await state.planning?.()
+        return others(dir,command,seconds,prompt,detail)
+      }
+      log.push(existsSync(join(imported(dir),'a.ctex')) ? 'import-kept' : 'import-new')
+      const result = await state.importing(dir,detail)
+      log.push('imported')
+      return result
+    })
+  }
+  const kept = ()=>JSON.parse(readFileSync(join(f.local,'import-cache','default','info.json'),'utf8')).base
+  return {...f,log,state,run,kept,head:()=>f.git(['rev-parse','HEAD']).trim(),take:()=>log.splice(0)}
+}
+const timeTask = {...regression,dependsOn:[]}
+
+test('assets are imported while the plan is made, and the import is kept for the next job',async t=>{
+  const {run,take,kept,head,state,git,cwd,local,events} = assetFixture(t)
+  const first = await run([timeTask])
+  assert.equal(first.result,'success',JSON.stringify(first.stop))
+  const order = take()
+  assert.ok(order.indexOf('imported') < order.indexOf('worker'))   // never beside a worker
+  assert.deepEqual([...order].sort(),['gut','import-kept','import-new','imported','imported','plan','review','worker'])
+  assert.equal(kept(),head())
+  assert.deepEqual(readdirSync(join(local,'import-cache')),['default'])
+  assert.equal((await run([timeTask])).result,'success')
+  assert.deepEqual(take().filter(x=>x.startsWith('import-')),['import-kept','import-kept'])
+  assert.deepEqual(events.filter(e=>e.phase === 'prepare').map(e=>e.cached),[false,true])
+  // Other files: the cache stays as it is. A new asset renews it, changed import settings make it unusable.
+  const before = kept()
+  writeFileSync(join(cwd,'README.md'),'more\n'); git(['commit','-qam','Text'])
+  await run([timeTask])
+  assert.equal(kept(),before)
+  writeFileSync(join(cwd,'art','b.png.import'),'v1'); git(['add','.']); git(['commit','-qm','More art'])
+  take(); await run([timeTask])
+  assert.equal(take()[0].replace('plan','import-kept'),'import-kept')
+  assert.equal(kept(),head())
+  writeFileSync(join(cwd,'art','a.png.import'),'v2'); git(['commit','-qam','Other settings'])
+  await run([timeTask])
+  assert.ok(take().includes('import-new'))
+  assert.equal(kept(),head())
+})
+
+test('a job without tests does not wait for the import, and a failed plan stops it',async t=>{
+  const {run,local,git,state} = assetFixture(t)
+  let stopped = 0
+  const started = Promise.withResolvers()
+  state.planning = ()=>started.promise
+  state.importing = (_,detail)=>new Promise(resolve=>{ detail.stop = ()=>{ stopped++; resolve('failed') }; started.resolve() })
+  const done = await run([doc])
+  assert.deepEqual([done.result,stopped],['success',1],JSON.stringify(done.stop))
+  assert.equal(existsSync(join(local,'import-cache')),false)
+  await assert.rejects(run([{...doc,files:['../x.md']}]),/allowed paths/)
+  assert.equal(stopped,2)
+  assert.equal(git(['worktree','list']).trim().split('\n').length,2)   // the project and the first job
+})
+
+test('a failed early import costs nothing: the one after the worker decides',async t=>{
+  const {run,state,log,local} = assetFixture(t), works = state.importing
+  let count = 0
+  state.importing = (dir,detail)=>++count === 1 ? 'failed' : works(dir,detail)
+  const done = await run([timeTask])
+  assert.equal(done.result,'success',JSON.stringify(done.stop))
+  assert.equal(log.filter(x=>x.startsWith('import-')).length,2)
+  assert.equal(existsSync(join(local,'import-cache')),false)
+})
+
+test('files an early import adds to old scripts do not stop the plan',async t=>{
+  const {run,state,local} = assetFixture(t), works = state.importing
+  let count = 0
+  state.importing = (dir,detail)=>{
+    if (++count === 1) { writeFileSync(join(dir,'tests/test_time.gd.uid'),'uid://abc\n'); writeFileSync(join(dir,'art/a.png.import'),'rewritten') }
+    return works(dir,detail)
+  }
+  const done = await run([timeTask])
+  assert.equal(done.result,'success',JSON.stringify(done.stop))
+  assert.deepEqual(done.tasks[0].files,['tests/test_time.gd'])
+  assert.equal(existsSync(join(local,'import-cache')),false)   // not a clean import, so not kept
 })
 
 const inputId = '01234567-0000-0000-0000-0123456789ab'
@@ -1516,6 +1649,75 @@ test('the work list runs goals in turn and leaves the ones that need a person',a
   for (const {id} of [items[0],items[2]]) assert.equal(git(['rev-parse',`ai-goal/${id}~1`]).trim(),base)
   assert.equal((await list('run','--execute')).result,'success')
   assert.deepEqual([planned.length,notices.length],[3,1])   // nothing was left to run
+})
+
+// Runs the goals of a list side by side; `gate` can hold a goal at one of its steps.
+function sideBySide(t, tasks = ()=>[doc], extra = {}) {
+  const f = managedFixture(t), folders = {}, running = {now:0,most:0}
+  writeFileSync(join(f.local,'config.json'),JSON.stringify({...managed,parallelGoals:2}))
+  const gate = {}
+  const goalOf = new Map()   // worktree → goal number
+  const execute = async (dir,command,seconds,prompt,detail)=>{
+    const plan = isManager(prompt) && !prompt.includes('reviewing one worker change')
+    if (plan) goalOf.set(dir,Number(/, part (\d)/.exec(prompt)[1]))
+    const n = goalOf.get(dir)
+    if (plan) { running.most = Math.max(running.most,++running.now); await gate.plan?.(n) }
+    if (!prompt) (folders[n] ??= new Set()).add(Object.values(command[2])[0])
+    if (extra.fail?.(n)) { detail.stderr = 'Error: usage limit reached'; detail.exitCode = 1; return 'failed' }
+    const result = await team({plan:{tasks:tasks(n)}})(dir,command,seconds,prompt,detail)
+    if (plan) running.now--
+    return result
+  }
+  const list = (...args)=>f.call(['list',...args],execute,{},{notify:()=>{},freeMemory:extra.freeMemory ?? (()=>Infinity)})
+  return {...f,list,gate,folders,running,fill:async count=>{ for (let n = 1; n <= count; n++) await list('add',goalText(n),'--execute') }}
+}
+// Resolves for everybody once `count` have arrived.
+function meeting(count) {
+  const {promise,resolve} = Promise.withResolvers()
+  return ()=>{ if (!--count) resolve(); return promise }
+}
+
+test('two goals of the list run side by side, each on its own',async t=>{
+  const {list,fill,gate,folders,events,base,git,local} = sideBySide(t,n=>[n === 1 ? timeTask : {...doc,gut:['test_time']}])
+  await fill(2)
+  gate.plan = meeting(2)   // neither plan is finished before both have started: this hangs if they run in turn
+  const {items,...done} = await list('run','--execute')
+  assert.deepEqual([done.result,done.done],['success',2],JSON.stringify(events.at(-1)))
+  for (const {id} of items) assert.equal(git(['rev-parse',`ai-goal/${id}~1`]).trim(),base)
+  assert.deepEqual([...folders[1]],[join(local,'godot-user','default')])
+  assert.deepEqual([...folders[2]],[join(local,'godot-user','default@2')])
+  assert.deepEqual([...new Set(events.filter(e=>e.phase === 'planned').map(e=>e.goalNumber))].sort(),[1,2])
+  assert.equal(events.some(e=>e.phase.startsWith('leftover')),false)   // the other plan is not taken for a dead one
+  assert.equal(existsSync(join(local,'lock')),false)
+  assert.equal(progressLine({phase:'done',task:'x',goalNumber:2}),'[2] x: done')
+})
+
+test('goals side by side that change the same file are named, those of one after another too',async t=>{
+  const {list,fill,events} = sideBySide(t)
+  await fill(2)
+  assert.equal((await list('run','--execute')).done,2)
+  const [found] = events.filter(e=>e.phase === 'list-overlap')
+  assert.deepEqual([[found.number,found.other].sort(),found.files],[[1,2],['README.md']])
+  assert.match(progressLine(found,'tr'),/README\.md.*çakışabilir/)
+})
+
+test('without enough free memory the goals run in turn',async t=>{
+  const {list,fill,running,events} = sideBySide(t,undefined,{freeMemory:()=>1e9})
+  await fill(3)
+  assert.equal((await list('run','--execute')).done,3)
+  assert.equal(running.most,1)
+  assert.ok(events.some(e=>e.phase === 'list-memory'))
+})
+
+test('when no model can work, a goal that is running finishes and no other starts',async t=>{
+  const {list,fill,gate,local} = sideBySide(t,undefined,{fail:n=>n === 1})
+  await fill(4)
+  gate.plan = meeting(2)
+  const stopped = await list('run','--execute')
+  assert.match(stopped.stopped,/Manager call failed/)
+  assert.deepEqual(stopped.items.map(i=>i.state),['waiting','success','waiting','waiting'])
+  writeFileSync(join(local,'config.json'),JSON.stringify({...managed,parallelGoals:9}))
+  await assert.rejects(list('run','--execute'),/parallelGoals/)
 })
 
 test('a list run without a terminal still says what it is doing',async t=>{

@@ -21,7 +21,7 @@ const languages = {
           ["manage '<goal>'", 'Plan and do a goal. --prepare only plans, --execute plans and works'],
           ['resume <job>', 'Show a saved job. --execute runs or continues it'],
           ["list add '<goal>'", 'Add a goal to the work list'],
-          ['list, list run', 'Show the work list, or run its goals one after another']]],
+          ['list, list run', 'Show the work list, or run its goals']]],
         ['See results', [
           ['summary <job>', 'What was done and what comes next'],
           ['diagnose <job>', 'Why a job stopped'],
@@ -75,7 +75,7 @@ const languages = {
           ["manage '<hedef>'", 'Hedefi planlar ve yapar. --prepare yalnızca planlar, --execute planlayıp yapar'],
           ['resume <iş>', 'Kayıtlı işi gösterir. --execute başlatır ya da sürdürür'],
           ["list add '<hedef>'", 'İş listesine hedef ekler'],
-          ['list, list run', 'İş listesini gösterir ya da hedefleri art arda yapar']]],
+          ['list, list run', 'İş listesini gösterir ya da hedefleri yapar']]],
         ['Sonuçlara bak', [
           ['summary <iş>', 'Ne yapıldı, sırada ne var'],
           ['diagnose <iş>', 'İş neden durdu'],

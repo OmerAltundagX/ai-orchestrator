@@ -5,26 +5,22 @@ import { spawnSync } from 'node:child_process'
 import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { check } from './plan.mjs'
-import { git } from './process.mjs'
+import { git, run } from './process.mjs'
 
 const lockedIndex = 'Another Git command is using this working copy, or one was cut off a moment ago. Try again in a few minutes.'
 
+const gitEnv = {GIT_TERMINAL_PROMPT:'0', GIT_OPTIONAL_LOCKS:'0', GIT_LFS_SKIP_SMUDGE:'1'}
+const gitArgs = (hookDir, args) => ['-c', `core.hooksPath=${hookDir.replace(/\\/g, '/')}`, '-c', 'core.fsmonitor=false',
+  '-c', 'commit.gpgSign=false', '-c', 'core.quotePath=false', ...args]
+
 export function gitCommand(cwd, args, spawn = spawnSync, baseEnv = process.env) {
   const env = Object.fromEntries(Object.entries(baseEnv).filter(([key]) => !/^GIT_/i.test(key)))
-  env.GIT_TERMINAL_PROMPT = '0'
-  env.GIT_OPTIONAL_LOCKS = '0'
-  env.GIT_LFS_SKIP_SMUDGE = '1'
+  Object.assign(env, gitEnv)
 
   const hookDir = makeHookDir(hookPathJoin(hookTempRoot(), 'godot-ai-hooks-'))
 
   try {
-    const result = spawn(git, [
-      '-c', `core.hooksPath=${hookDir.replace(/\\/g, '/')}`,
-      '-c', 'core.fsmonitor=false',
-      '-c', 'commit.gpgSign=false',
-      '-c', 'core.quotePath=false',
-      ...args
-    ], {
+    const result = spawn(git, gitArgs(hookDir, args), {
       cwd, env, encoding:'utf8', windowsHide:true,
       timeout:180000, maxBuffer:2 * 1024 * 1024
     })
@@ -36,6 +32,18 @@ export function gitCommand(cwd, args, spawn = spawnSync, baseEnv = process.env) 
     removeHookDir(hookDir, {
       recursive:true, force:true, maxRetries:3, retryDelay:100
     })
+  }
+}
+
+// The same for a slow command that must not hold up everything else. Inherited GIT_* variables do not
+// reach it, because `run` passes on only a short list. Rejects when Git fails; its output is not needed.
+export async function gitBackground(cwd, args) {
+  const hookDir = makeHookDir(hookPathJoin(hookTempRoot(), 'godot-ai-hooks-'))
+  try {
+    const result = await run(cwd, [git, gitArgs(hookDir, args), gitEnv], 600, undefined, {capture:4000})
+    check(result === 'success', `Git ${args[0]} failed. Inspect the worktree manually.`)
+  } finally {
+    removeHookDir(hookDir, {recursive:true, force:true, maxRetries:3, retryDelay:100})
   }
 }
 
@@ -67,12 +75,10 @@ export function usesLfs(dir) {
   try { return /\bfilter=lfs\b/.test(readFileSync(join(dir, '.gitattributes'), 'utf8')) } catch { return false }
 }
 
+// LFS files are still pointers and nothing is imported: prepareWorktree (prepare.mjs) does both.
 export function createWorktree(gitRun, root, cwd, branch, base) {
   gitRun(root, ['worktree', 'add', '-b', branch, '--', cwd, base])
-  // This command populates assets already present in the shared local LFS cache.
-  if (usesLfs(cwd)) gitRun(cwd, ['lfs', 'checkout'])
   verifyRepository(gitRun, cwd, branch, base, root)
-  check(!gitStatus(gitRun, cwd).length, 'New worktree is dirty')
 }
 
 // A Git command that was killed leaves index.lock behind, and every later one that writes refuses.

@@ -287,6 +287,7 @@ export async function readClaudeWeekly(seconds = 20, command = [claudeCli, ['-p'
 export const readWeeklyLimit = provider => provider === 'claude' ? readClaudeWeekly() : readCodexWeekly()
 
 // `detail` optionally requests bounded capture or a complete scan of both Godot import streams.
+// While the process runs, `detail.stop` ends it early.
 export function run(cwd, [exe,args,extra], seconds, input, detail = {}) {
   const childEnv = limitedEnv(extra)
   return new Promise(resolve => {
@@ -295,6 +296,7 @@ export function run(cwd, [exe,args,extra], seconds, input, detail = {}) {
     const child = spawn(exe,args,{ cwd, env:childEnv, shell:false, windowsHide:true,
       detached:!win, stdio:['pipe',pipeOutput ? 'pipe' : input ? 'ignore' : 'inherit',pipeOutput || input ? 'pipe' : 'inherit'] })
     track(child)
+    detail.stop = () => stopTree(child)
     const scans = detail.scanGodotImport ? {
       stdout:scanGodotOutput(child.stdout), stderr:scanGodotOutput(child.stderr)
     } : null

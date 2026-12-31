@@ -106,9 +106,10 @@ export async function main(argv, cwd, execute = run, env = process.env, adapters
       projects:registry && !values.project ? registry.projects : [project]})
     if (action === 'lessons') return lessonsCommand({local, project:project.name, arg, execute:values.execute === true})
     if (action === 'list') {
-      const {progress, notify:show = notify, ...rest} = adapters
-      return await listCommand({local, args:positionals.slice(1), project, execute:values.execute === true, progress,
-        goalRun:(action, arg, name, values, progress) => goalCommand({action, arg, values, project:findProject(name), findProject, local, execute, env, ...rest,
+      const {progress, notify:show = notify, freeMemory, ...rest} = adapters
+      return await listCommand({local, args:positionals.slice(1), project, execute:values.execute === true, progress, freeMemory,
+        parallel:readConfig(local).parallelGoals,
+        goalRun:(action, arg, name, values, progress, slot) => goalCommand({action, arg, values, project:findProject(name), findProject, local, execute, env, slot, ...rest,
           ...(progress ? {progress} : {})}),
         notice:async report => { if (readConfig(local).notify !== false) await show(...listNotice(report, readLanguage(local))) }})
     }

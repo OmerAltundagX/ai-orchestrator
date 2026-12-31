@@ -78,11 +78,13 @@ function remove(gitRun, project, item, {present, reason}) {
 // A run that was killed while it planned leaves a worktree and branch without a queue. The caller holds
 // the lock, so nothing uses them. Only what has no commit and no edit of its own goes; with `id` it is
 // the unfinished worktree of that queue. Never throws: the new job does not depend on it.
-export function removeLeftovers({project, local, gitRun, progress, id}) {
+// `busy` holds the queues that this process is planning right now.
+export function removeLeftovers({project, local, gitRun, progress, id, busy = new Set()}) {
   let items = []
   try { items = goalBranches(gitRun, project.root) } catch {}
   for (const item of items) {
     try {
+      if (busy.has(item.id)) continue
       if (id === undefined ? item.path === null || queueState(local, item.id).state !== 'no-record' : item.id !== id) continue
       const found = inspect(gitRun, local, project, item)
       if (found.blocker || (id === undefined && !found.present)) continue

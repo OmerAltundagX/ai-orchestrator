@@ -59,12 +59,14 @@ const languages = {
       forget:'To forget one: node cli.mjs lessons NUMBER --execute', forgotten:text => `Forgotten: ${text}`, would:text => `Would forget: ${text}\nTo do it, add --execute.`},
     list:{empty:'The list is empty. Add a goal: node cli.mjs list add "<goal>" --execute', state:{waiting:'WAITING', failed:'NOT PLANNED', unknown:'UNKNOWN', 'no-model':'NO MODEL'},
       added:goal => `Added: ${goal}`, removed:goal => `Removed from the list: ${goal}`, preview:'Nothing was saved. To do it, add --execute.',
-      stopped:why => `The list stopped and keeps its place: ${why}`, run:'Run the waiting goals one after another: node cli.mjs list run --execute',
+      stopped:why => `The list stopped and keeps its place: ${why}`, run:'Run the waiting goals: node cli.mjs list run --execute',
       look:id => `node cli.mjs summary ${shortId(id)}`, notice:(done, attention) => [`${plural(done, 'goal')} finished`, attention ? `${attention} need${attention === 1 ? 's' : ''} your attention` : 'Review the branches when you are ready'],
       noticeStopped:'The work list stopped'},
     progress:{
       leftover:e => `Removed the empty working copy of a run that was cut off (${shortId(e.id)})`,
       'leftover-kept':e => `A run that was cut off left a working copy that needs a look: node cli.mjs clean ${shortId(e.id)}`,
+      prepare:e => e.cached ? 'Preparing the assets in the background, from an earlier import'
+        : 'Importing all assets in the background. This takes longer once and is kept for later jobs',
       planning:e => `Planning with ${e.model}`,
       manager:e => `${e.purpose === 'plan' ? 'Planning' : 'Reviewing'} with ${e.model}`,
       'manager-failed':e => `${e.model} could not run (${e.reason})`,
@@ -76,6 +78,8 @@ const languages = {
       'shots-before':e => `${e.task}: taking ${plural(e.count, 'screenshot')} of the game before the change`,
       play:e => `${e.task}: playing the game for the review (${plural(e.count, 'step')})`,
       'list-goal':e => `\nGoal ${e.number} of ${e.all}: ${e.goal}`,
+      'list-overlap':e => `Goals ${e.other} and ${e.number} both changed ${e.files.join(', ')}. Merging both may conflict`,
+      'list-memory':() => 'Too little free memory for another goal beside the running one. It starts when that one is done',
       'list-failed':e => `Goal ${e.number} could not run: ${e.reason}`,
       lesson:e => `Lesson kept for later jobs: ${e.text}`,
       uncommitted:e => `${plural(e.files, 'uncommitted file')} in the project left alone. This job starts from the last commit`,
@@ -143,12 +147,14 @@ const languages = {
       forget:'Birini silmek için: node cli.mjs lessons NUMARA --execute', forgotten:text => `Silindi: ${text}`, would:text => `Silinecek ders: ${text}\nSilmek için --execute ekle.`},
     list:{empty:'Liste boş. Hedef eklemek için: node cli.mjs list add "<hedef>" --execute', state:{waiting:'SIRADA', failed:'PLANLANAMADI', unknown:'BİLİNMİYOR', 'no-model':'YÖNETİCİ ÇALIŞAMADI'},
       added:goal => `Eklendi: ${goal}`, removed:goal => `Listeden çıkarıldı: ${goal}`, preview:'Henüz kaydedilmedi. Kaydetmek için --execute ekle.',
-      stopped:why => `Liste durdu, kaldığı yer saklandı: ${why}`, run:'Sıradaki hedefleri art arda çalıştırmak için: node cli.mjs list run --execute',
+      stopped:why => `Liste durdu, kaldığı yer saklandı: ${why}`, run:'Sıradaki hedefleri çalıştırmak için: node cli.mjs list run --execute',
       look:id => `node cli.mjs summary ${shortId(id)}`, notice:(done, attention) => [`${done} hedef bitti`, attention ? `${attention} hedef sana bakmayı bekliyor` : 'Hazır olduğunda dalları inceleyebilirsin'],
       noticeStopped:'İş listesi durdu'},
     progress:{
       leftover:e => `Yarıda kesilen bir çalışmadan kalan boş çalışma kopyası silindi (${shortId(e.id)})`,
       'leftover-kept':e => `Yarıda kesilen bir çalışmadan kalan kopyaya bakman gerekiyor: node cli.mjs clean ${shortId(e.id)}`,
+      prepare:e => e.cached ? 'Oyun dosyaları arka planda hazırlanıyor (önceki içe aktarmadan)'
+        : 'Oyun dosyaları arka planda baştan içe aktarılıyor. Bu bir kez uzun sürer, sonraki işler için saklanır',
       planning:e => `Planlanıyor (${e.model})`,
       manager:e => `${e.purpose === 'plan' ? 'Planlanıyor' : 'İnceleniyor'} (${e.model})`,
       'manager-failed':e => `${e.model} çalışamadı (${e.reason})`,
@@ -160,6 +166,8 @@ const languages = {
       'shots-before':e => `${e.task}: değişiklikten önce oyundan ${e.count} ekran görüntüsü alınıyor`,
       play:e => `${e.task}: inceleme için oyun oynanıyor (${e.count} adım)`,
       'list-goal':e => `\nHedef ${e.number}/${e.all}: ${e.goal}`,
+      'list-overlap':e => `Hedef ${e.other} ve ${e.number} aynı dosyaları değiştirdi: ${e.files.join(', ')}. İkisini birleştirirken çakışabilir`,
+      'list-memory':() => 'Boş bellek ikinci bir hedefi yan yana çalıştırmaya yetmiyor. Çalışan hedef bitince başlayacak',
       'list-failed':e => `Hedef ${e.number} çalıştırılamadı: ${e.reason}`,
       lesson:e => `Sonraki işler için ders yazıldı: ${e.text}`,
       uncommitted:e => `Projede commit'lenmemiş ${e.files} dosya var, onlara dokunulmuyor. İş son commit'ten başlıyor`,
@@ -334,11 +342,13 @@ export function summaryFor(report, local, place = null) {
   return summarize(report, rows, readLanguage(local), place)
 }
 
-// One readable line per progress event; null for events that say nothing new to a person.
+// One readable line per progress event; null for events that say nothing new to a person. Goals that
+// run side by side have their number in front.
 export function progressLine(event, language = 'en') {
   const t = texts(language)
   const shown = event.reason ? {...event, reason:t.message(event.reason)} : event
-  return t.progress[event.phase]?.(shown) ?? null
+  const line = t.progress[event.phase]?.(shown) ?? null
+  return line && event.goalNumber ? `[${event.goalNumber}] ${line}` : line
 }
 export const languageKeys = Object.fromEntries(Object.entries(languages).map(([name, t]) =>
   [name, ['kind', 'label', 'steps', 'cause', 'lessons', 'list', 'progress', 'clean'].flatMap(group => Object.keys(t[group]))

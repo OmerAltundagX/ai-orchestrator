@@ -18,11 +18,17 @@ import { addLesson, lessonsFor } from './lessons.mjs'
 import { playHelp, playThrough } from './play.mjs'
 import { reopen, restoreAside } from './retry.mjs'
 import { removeLeftovers } from './clean.mjs'
-import { byproduct, checkpoint, createWorktree, discardWorktree, freeIndex, setAside, gitCommand, gitStatus, inspectEdits, objectId,
+import { prepareWorktree } from './prepare.mjs'
+import { turns } from './turns.mjs'
+import { byproduct, checkpoint, createWorktree, discardWorktree, freeIndex, setAside, gitBackground, gitCommand, gitStatus, inspectEdits, objectId,
   safeFile, translationOutput, unrecordedCheckpoint, unstage, verifyAiSettings, verifyRepository, worktreePath } from './worktree.mjs'
 
 const queueId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
 const same = (left, right) => JSON.stringify(left) === JSON.stringify(right)
+// Goals of a work list may run side by side in this process. Together they start at most three Godot
+// processes, and one that opens the game window has the screen for itself.
+const godotTurn = turns(3), screenTurn = turns(1)
+const planning = new Set()   // queues that have a worktree but no record yet
 const readJson = path => JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''))
 
 function checkDirectory(path) {
@@ -77,7 +83,7 @@ function report(queue, result, dryRun = false, cwd = null) {
 function validateQueue(queue, id, project) {
   check(queue.version === 1 && queue.id === id && queue.branch === `ai-goal/${id}` &&
     objectId.test(queue.base) && objectId.test(queue.head) && typeof queue.worktree === 'boolean' &&
-    typeof queue.generated === 'boolean' &&
+    typeof queue.generated === 'boolean' && [undefined, true].includes(queue.cold) &&
     Number.isSafeInteger(queue.maxTasks) && queue.maxTasks >= 1 && queue.maxTasks <= 16 &&
     Number.isSafeInteger(queue.maxAttempts) && queue.maxAttempts >= 1 && queue.maxAttempts <= 32 &&
     Number.isSafeInteger(queue.attempts) && queue.attempts >= 0 && queue.attempts <= queue.maxAttempts &&
@@ -348,6 +354,14 @@ async function finalCheck(cwd, queue, execute, gitRun, save, tools, logs) {
   state.result = 'success'
 }
 
+// Whether the next import is the first in this worktree, which may meet an empty cache.
+function firstImport(queue) {
+  const first = !queue.generated || queue.cold === true
+  queue.generated = true
+  delete queue.cold
+  return first
+}
+
 async function validateTask(cwd, task, queue, result, execute, gitRun, save, tools, logs) {
   let files = inspectEdits(gitRun, cwd, task, queue.generated)
   if (!files.length && task.files.length) throw fixable('worker', 'Worker produced no scoped edits',
@@ -361,8 +375,7 @@ async function validateTask(cwd, task, queue, result, execute, gitRun, save, too
     settle(result.review.passed, 'Automatic review blocked scoped edits')
   }
   if (task.gut.length) {
-    const fresh = !queue.generated
-    queue.generated = true
+    const fresh = firstImport(queue)
     save()
     const before = fingerprint(cwd, edits)
     await verifyImport(cwd,result,execute,fresh,save,tools)
@@ -428,8 +441,10 @@ function recoverInterrupted({queue, project, gitRun, root, cwd, local, save, pro
 }
 
 // `project` is the selected project (project.mjs); `findProject` resolves a saved queue's project.
+// `slot` numbers the goals that run side by side, so that each has its own Godot user folder.
 export async function goalCommand({action, arg, values, project, findProject = () => project, local, execute, env,
-  gitRun = gitCommand, readWeekly = readWeeklyLimit, progress = event => console.error(JSON.stringify(event))}) {
+  gitRun = gitCommand, gitLater = gitRun === gitCommand ? gitBackground : async (...args) => gitRun(...args), slot = 1,
+  readWeekly = readWeeklyLimit, progress = event => console.error(JSON.stringify(event))}) {
   let root = project.root
   check(values.tier === undefined && !values.approve, 'Use --approve-task ID on an executing resume')
   const direct = action === 'submit'
@@ -493,6 +508,14 @@ export async function goalCommand({action, arg, values, project, findProject = (
     limits = latest
     settings.config = applyLimits(configured, limits)
   }
+  const runGodot = (...args) => godotTurn(() => execute(...args))
+  const runGame = (...args) => screenTurn(() => runGodot(...args))
+  const godotTools = () => {
+    const tools = toolsFor(settings.config, project, env, local)
+    return slot > 1 ? {...tools, userData:`${tools.userData}@${slot}`} : tools   // @ cannot be part of a project name
+  }
+  const prepare = (base, tracked, importing) => prepareWorktree({cwd, root, local, project, base, tracked, tools:godotTools(),
+    gitRun, gitLater, execute:runGodot, importProject:verifyImport, progress, importing})
   let fresh = false
   if (creating) {
     const maxTasks = budget(values['max-tasks'], 6, 16)
@@ -517,7 +540,7 @@ export async function goalCommand({action, arg, values, project, findProject = (
     const base = gitRun(root, ['rev-parse', 'HEAD']).trim()
     check(objectId.test(base), 'Invalid source commit')
     verifyRepository(gitRun, root, null, base)
-    removeLeftovers({project, local, gitRun, progress})
+    removeLeftovers({project, local, gitRun, progress, busy:planning})
     let managed
     let tasks = submitted
     const branch = `ai-goal/${id}`
@@ -529,17 +552,20 @@ export async function goalCommand({action, arg, values, project, findProject = (
       verifyRepository(gitRun, source, isolated ? branch : null, base, root)
       check(!gitStatus(gitRun, source).length, isolated ? 'Planning changed files' : 'Source checkout changed during planning')
     }
-    if (!direct) {
-      verifyAiSettings(root)
-      await refreshLimits()
-      fresh = true
-    }
-    if (isolated) {
-      check(!existsSync(cwd), 'Unexpected worktree directory')
-      mkdirSync(join(local, 'worktrees'), {recursive:true})
-      createWorktree(gitRun, root, cwd, branch, base)
-    }
+    if (!direct) verifyAiSettings(root)
+    let preparing, ready
     try {
+      if (isolated) {
+        check(!existsSync(cwd), 'Unexpected worktree directory')
+        mkdirSync(join(local, 'worktrees'), {recursive:true})
+        planning.add(id)
+        createWorktree(gitRun, root, cwd, branch, base)
+        preparing = prepare(base, trackedFiles(gitRun, cwd), true)
+      }
+      if (!direct) {
+        await refreshLimits()
+        fresh = true
+      }
       if (managing) {
         managed = {calls:0, maxCalls, routes:{}, approvals:{}}
         const spend = () => { check(managed.calls < managed.maxCalls, 'Manager call budget exhausted'); managed.calls++ }
@@ -574,19 +600,25 @@ export async function goalCommand({action, arg, values, project, findProject = (
           ...(Object.keys(decided.plays).length ? {plays:decided.plays} : {})})
       }
       tasks ??= await decompose(source, arg, maxTasks, settings, execute, progress, gitRun, project)
+      if (!tasks.some(task => task.gut.length)) preparing?.stopImport()
+      ready = await preparing?.done
       if (!direct) unchanged()
     } catch (error) {
-      if (isolated) try { discardWorktree(gitRun, root, cwd, branch) } catch {}
+      preparing?.stopImport()
+      try { await preparing?.done } catch {}
+      if (preparing) try { discardWorktree(gitRun, root, cwd, branch) } catch {}
+      planning.delete(id)
       throw error
     }
     const overlap = [...new Set(tasks.flatMap(task => task.files))].filter(file => uncommitted.includes(file))
     if (overlap.length) progress({phase:'overlap', files:overlap})
     queue = {version:1, id, created:new Date().toISOString(), ...(direct ? {} : {goal:arg.trim()}),
       project:{name:project.name, root:project.root}, branch, base, head:base, worktree:isolated,
-      generated:false, maxTasks, maxAttempts, attempts:0, tasks, results:Object.create(null),
+      generated:ready?.generated === true, ...(ready?.cold ? {cold:true} : {}), maxTasks, maxAttempts, attempts:0, tasks, results:Object.create(null),
       ...(managed ? {managed} : {})}
     mkdirSync(dir, {recursive:true})
     save()
+    planning.delete(id)
     progress({phase:'planned', id, tasks:tasks.length})
     if (!values.execute) return report(queue, 'prepared', true, cwd)
   }
@@ -643,7 +675,9 @@ export async function goalCommand({action, arg, values, project, findProject = (
         save()
         mkdirSync(join(local, 'worktrees'), {recursive:true})
         createWorktree(gitRun, root, cwd, queue.branch, queue.base)
-        queue.worktree = true
+        const tested = queue.tasks.some(task => task.gut.length)
+        const {generated, cold} = await prepare(queue.base, tested ? trackedFiles(gitRun, cwd) : [], false).done
+        Object.assign(queue, {worktree:true, generated}, cold ? {cold} : {})
       }
       verifyRepository(gitRun, cwd, queue.branch, queue.head, root)
       verifyAiSettings(cwd)
@@ -674,17 +708,16 @@ export async function goalCommand({action, arg, values, project, findProject = (
       const wanted = task.files.length ? queue.managed?.visuals?.[task.id] ?? [] : []
       const shoot = name => {
         checkDirectory(join(local, 'shots'))
-        return takeShots({shots:wanted, cwd, dir:shotDir, name, execute, tools:toolsFor(settings.config, project, env, local)})
+        return takeShots({shots:wanted, cwd, dir:shotDir, name, execute:runGame, tools:godotTools()})
       }
       // How it looked before the change, for comparison in the review.
       if (previous?.before && (ready || previous.before.head === queue.head)) result.before = previous.before
       else if (wanted.length && !ready) {
         progress({phase:'shots-before', task:task.id, count:wanted.length})
-        const fresh = !queue.generated
-        queue.generated = true
+        const fresh = firstImport(queue)
         save()
         try {
-          await verifyImport(cwd, {}, execute, fresh, () => {}, toolsFor(settings.config, project, env, local))
+          await verifyImport(cwd, {}, runGodot, fresh, () => {}, godotTools())
           result.before = {head:queue.head, shots:await shoot(`${task.id}-before`)}
           save()
         } catch {}   // the import after the worker reports what is wrong
@@ -752,8 +785,7 @@ export async function goalCommand({action, arg, values, project, findProject = (
           verifyRepository(gitRun, cwd, queue.branch, queue.head, root)
           if (correction) stronger(!same(correction.files, inspectEdits(gitRun, cwd, task, true)) ||
             !same(correction.hashes, fingerprint(cwd, correction.files)), correction.reason + '. The correction changed nothing.', 'An earlier worker changed nothing')
-          files = await validateTask(cwd, task, queue, result, execute, gitRun, save,
-            toolsFor(settings.config, project, env, local), join(local, 'logs', id))
+          files = await validateTask(cwd, task, queue, result, runGodot, gitRun, save, godotTools(), join(local, 'logs', id))
           verifyRepository(gitRun, cwd, queue.branch, queue.head, root)
           if (queue.managed && files.length) {
             const spend = () => { check(queue.managed.calls < queue.managed.maxCalls, 'Manager call budget exhausted'); queue.managed.calls++; save() }
@@ -769,7 +801,7 @@ export async function goalCommand({action, arg, values, project, findProject = (
               checkDirectory(join(local, 'shots'))
               checkDirectory(join(local, 'plays'))
               result.play = await playThrough({play:steps, cwd, dir:join(local, 'plays', id), shotDir, name:`${task.id}-${result.attempts}`,
-                execute, tools:toolsFor(settings.config, project, env, local)})
+                execute:runGame, tools:godotTools()})
               save()
             }
             const located = taken => taken.map(shot => shot.files ? {...shot, files:shot.files.map(file => join(shotDir, file).replaceAll('\\', '/'))} : shot)
@@ -893,7 +925,7 @@ export async function goalCommand({action, arg, values, project, findProject = (
     save()
     try {
       verifyRepository(gitRun, cwd, queue.branch, queue.head, root)
-      await finalCheck(cwd, queue, execute, gitRun, save, toolsFor(settings.config, project, env, local), join(local, 'logs', id))
+      await finalCheck(cwd, queue, runGodot, gitRun, save, godotTools(), join(local, 'logs', id))
       verifyRepository(gitRun, cwd, queue.branch, queue.head, root)
       if (aside) queue.stop = {kind:'partial', task:aside.id, message:queue.results[aside.id].error}
       else delete queue.stop
