@@ -40,7 +40,7 @@ const languages = {
     cause:{tools:'A tool failed; the change itself may be fine.', work:'The change itself did not pass.'},
     message:text => text,
     steps:{
-      success:() => 'Review the branch, then merge it yourself.',
+      success:id => `Review the branch. To join it with your project, tested first: node cli.mjs merge ${shortId(id)} --execute`,
       merged:() => 'Nothing, this job is already merged.',
       'merged-kept':() => 'This job is already merged. To remove its working copy: node cli.mjs clean --execute',
       gone:() => 'The working copy of this job was removed, so it cannot go on. Start a new goal instead.',
@@ -77,6 +77,8 @@ const languages = {
       'leftover-kept':e => `A run that was cut off left a working copy that needs a look: node cli.mjs clean ${shortId(e.id)}`,
       prepare:e => e.cached ? 'Preparing the assets in the background, from an earlier import'
         : 'Importing all assets in the background. This takes longer once and is kept for later jobs',
+      merging:e => `Joining ${plural(e.jobs, 'job')} with ${e.into} in a copy`,
+      'merge-tests':e => `Running ${plural(e.count, 'test script')} on the joined work`,
       planning:e => `Planning with ${e.model}`,
       manager:e => `${e.purpose === 'plan' ? 'Planning' : 'Reviewing'} with ${e.model}`,
       'manager-failed':e => `${e.model} could not run (${e.reason})`,
@@ -133,7 +135,7 @@ const languages = {
     cause:{tools:'Bir araç çalışmadı, değişikliğin kendisi doğru olabilir.', work:'Değişikliğin kendisi kontrolden geçmedi.'},
     message:text => turkishMessages.reduce((out, [from, to]) => out.replace(from, () => to), text),
     steps:{
-      success:() => 'Dalı incele, sonra kendin birleştir.',
+      success:id => `Dalı incele. Önce test edip projene almak için: node cli.mjs merge ${shortId(id)} --execute`,
       merged:() => 'Yapılacak bir şey yok, bu iş zaten birleştirilmiş.',
       'merged-kept':() => 'Bu iş zaten birleştirilmiş. Çalışma kopyasını silmek için: node cli.mjs clean --execute',
       gone:() => 'Bu işin çalışma kopyası silinmiş, sürdürülemez. Bunun yerine yeni bir hedef ver.',
@@ -170,6 +172,8 @@ const languages = {
       'leftover-kept':e => `Yarıda kesilen bir çalışmadan kalan kopyaya bakman gerekiyor: node cli.mjs clean ${shortId(e.id)}`,
       prepare:e => e.cached ? 'Oyun dosyaları arka planda hazırlanıyor (önceki içe aktarmadan)'
         : 'Oyun dosyaları arka planda baştan içe aktarılıyor. Bu bir kez uzun sürer, sonraki işler için saklanır',
+      merging:e => `${e.jobs} iş, bir kopyada ${e.into} dalıyla birleştiriliyor`,
+      'merge-tests':e => `Birleşmiş halde ${e.count} test dosyası çalıştırılıyor`,
       planning:e => `Planlanıyor (${e.model})`,
       manager:e => `${e.purpose === 'plan' ? 'Planlanıyor' : 'İnceleniyor'} (${e.model})`,
       'manager-failed':e => `${e.model} çalışamadı (${e.reason})`,

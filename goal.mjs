@@ -14,7 +14,7 @@ import { parseReply, sanitize } from './sanitize.mjs'
 import { runAi } from './usage.mjs'
 import { readProviderLimits, validation, worker } from './process.mjs'
 import { toolsFor } from './project.mjs'
-import { shotOptions, takeShots } from './visual.mjs'
+import { debugScript, shotOptions, takeShots } from './visual.mjs'
 import { addLesson, lessonsFor } from './lessons.mjs'
 import { fitPlays, optionScenes, playHelp, playThrough } from './play.mjs'
 import { reopen, restoreAside } from './retry.mjs'
@@ -330,7 +330,7 @@ async function runGut(cwd, selector, execute, tools, log) {
 
 // Test scripts of one task run side by side, each with its own user folder, so they cannot meet in a save.
 // A task has at most three; a longer list runs in groups of three.
-async function runGuts(cwd, selectors, execute, tools, logOf) {
+export async function runGuts(cwd, selectors, execute, tools, logOf) {
   const ran = []
   for (let i = 0; i < selectors.length; i += 3) ran.push(...await Promise.all(selectors.slice(i, i + 3).map((selector, n) =>
     runGut(cwd, selector, execute, n && tools.userData ? {...tools, userData:`${tools.userData}-${n + 1}`} : tools, logOf(selector)))))
@@ -605,7 +605,7 @@ async function runGoal({action, arg, values, project, findProject = () => projec
         if (!decided) {
           const reply = await askManager({settings, execute, cwd:source, purpose:'plan', id, progress, spend, bare:Boolean(scout),
             prompt:managerPlanPrompt(arg, maxTasks, context, {root:source, log:settings.log, config:settings.config,
-              together:together > 1, shots:shotOptions(source, project), lessons:lessonsFor(local, project.name),
+              together:together > 1, shots:shotOptions(source, project), extend:debugScript(source, project), lessons:lessonsFor(local, project.name),
               play:playHelp(source, project, scenes)})})
           try { decided = readManagerPlan(reply.reply, maxTasks, arg, project) }
           catch (error) { throw Error(error.message + (reply.reply === undefined ? '. Response: ' + reply.sample : '')) }
@@ -861,10 +861,10 @@ async function runGoal({action, arg, values, project, findProject = () => projec
             const [played] = result.play ? located([result.play]) : []
             const pictures = [...old, ...shots, ...(played ? [played] : [])].flatMap(shot => shot.files ?? [])
             const checks = queue.managed.checks?.[task.id] ?? []
+            const evidence = reviewEvidence(gitRun, cwd, files.filter(path => !translationOutput(task, path)), queue.managed.scout ? 12 : 3)
             const {model, reply, sample} = await askManager({settings, execute, cwd, purpose:'review', id, progress, spend,
-              images:pictures.length ? {dir:shotDir, files:pictures} : null, bare:Boolean(queue.managed.scout) && !pictures.length,
-              prompt:managerReviewPrompt(task, result, reviewEvidence(gitRun, cwd,
-                files.filter(path => !translationOutput(task, path)), queue.managed.scout ? 12 : 3), correction?.feedback ?? earlier?.feedback, shots, checks, old, played,
+              images:pictures.length ? {dir:shotDir, files:pictures} : null, bare:Boolean(queue.managed.scout) && !pictures.length && !evidence.cut,
+              prompt:managerReviewPrompt(task, result, evidence, correction?.feedback ?? earlier?.feedback, shots, checks, old, played,
                 wholeGoal(queue, task, cwd, gitRun))})
             try { result.managerReview = {model, ...readReview(reply, checks)} }
             catch (error) { result.managerResponseSample = sample; save(); throw error }

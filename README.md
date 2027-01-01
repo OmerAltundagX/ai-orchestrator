@@ -11,7 +11,7 @@ Give it a goal in one sentence. A manager model splits it into small tasks, chea
 2. **Work.** One worker at a time per goal edits only the files its task names. With `parallelTasks`, tasks that do not need each other are written at the same time, and with `parallelGoals` several goals run side by side, each in its own copy. Simple tasks go to the cheapest model.
 3. **Check.** The orchestrator checks the scope, imports the project in Godot and runs the task's GUT tests.
 4. **Review.** The manager reads the diff, answers each check and, if the project has a `visual` script, compares screenshots from before and after for tasks that change how the game looks. With `play` turned on it can also have the game played: walk, attack or open a menu, then check the result. A real defect goes back to the worker once for correction. After a scout, failed tests go back up to three times before the manager looks. A task that still fails is set aside, and independent tasks go on.
-5. **Commit.** Accepted work is committed to an `ai-goal/<queue-id>` branch. At the end, the tests of all tasks run again together. Your own branch is never changed, merged or pushed.
+5. **Commit.** Accepted work is committed to an `ai-goal/<queue-id>` branch. At the end, the tests of all tasks run again together. Your own branch stays as it is until you run `merge`, and nothing is ever pushed.
 
 The models only write text and scoped edits. The orchestrator itself runs Git, Godot and the tests.
 
@@ -89,7 +89,7 @@ node cli.mjs manage 'Add a regression test for the time rules' --prepare
 node cli.mjs resume last --execute
 ```
 
-It ends with a short summary: what is done, what was set aside, the tokens used and the command that shows the changes. Review them and merge yourself when you are happy. Add `--json` for the full report. For Turkish text, set `language` to `tr` in `local/config.json`.
+It ends with a short summary: what is done, what was set aside, the tokens used and the command that shows the changes. Review them. When you are happy, `node cli.mjs merge <queue-id> --execute` tests the work together with your latest commits and then takes it into your project. Add `--json` for the full report. For Turkish text, set `language` to `tr` in `local/config.json`.
 
 ## Common commands
 
@@ -104,16 +104,17 @@ It ends with a short summary: what is done, what was set aside, the tokens used 
 | `history` | Show recent jobs with their IDs, and which ones are merged. |
 | `quota`, `workers` | Show the weekly limits left and how each model did. |
 | `list` | Show the work list. `list add '<goal>' --execute` adds a goal, `list run --execute` runs them and shows a desktop notice at the end. They run one after another, or side by side with `parallelGoals`. |
+| `merge <queue-id> ...` | Show what would be merged. With `--execute`, join up to four finished jobs with the checked-out branch in a copy, run their tests there, and move your branch forward only if they pass. Never pushes. |
 | `clean` | List old job branches and worktrees that can go. Add `--execute` to remove them. |
 | `lessons` | List what earlier jobs in the project taught. `lessons <number> --execute` forgets one. |
 | `gut <test> --execute` | Run one GUT test script without AI. |
 
-Run each as `node cli.mjs <command>`. For `<queue-id>` the first 4 or more characters are enough, or `last` for the latest job (not for `clean`). Add `--project NAME` to `manage`, `health` or `gut` to use a project other than the default.
+Run each as `node cli.mjs <command>`. For `<queue-id>` the first 4 or more characters are enough, or `last` for the latest job (not for `merge` and `clean`). Add `--project NAME` to `manage`, `health` or `gut` to use a project other than the default.
 
 ## Limits and safety
 
 - Task, worker and manager budgets cap every run. Change them with `--max-tasks`, `--max-attempts` and `--max-manager-calls`.
-- Workers cannot edit `addons`, `assets`, `project.godot` or agent instructions. Deleting, publishing, installing and merging stay manual.
+- Workers cannot edit `addons`, `assets`, `project.godot` or agent instructions. Deleting, publishing and installing stay manual, and work is merged only when you run `merge`.
 - The manager can approve high-risk tasks. Any it does not approve wait for you.
 - `quota` shows the real token counts of past calls. With `"remainingPercent": "auto"` it also shows how much is left of each weekly limit and of the limit of a few hours, and work is shared out accordingly.
 - Task text and file excerpts are sent to the AI providers. Files that look like they hold secrets are left out, but keep secrets out of goals and tracked files.

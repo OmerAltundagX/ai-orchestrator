@@ -4,7 +4,7 @@ import { resetTime, texts } from './summary.mjs'
 
 // Text for people at a terminal: help, errors and the reports that are not about one queue's result.
 // Scripts, pipes and --json keep getting the JSON report.
-export const commands = ['help', 'manage', 'resume', 'summary', 'diagnose', 'list', 'history', 'quota', 'workers', 'health', 'projects',
+export const commands = ['help', 'manage', 'resume', 'summary', 'diagnose', 'merge', 'list', 'history', 'quota', 'workers', 'health', 'projects',
   'clean', 'lessons', 'gut', 'import', 'visual', 'pause-worker', 'enable-worker', 'goal', 'submit', 'task']
 export const optionNames = ['execute', 'approve', 'tier', 'prepare', 'approve-task', 'max-tasks', 'max-attempts', 'max-manager-calls', 'project', 'json']
 
@@ -28,6 +28,7 @@ const languages = {
           ['history', 'Recent jobs with their IDs'],
           ['quota, workers', 'Weekly limits left, and how each model did']]],
         ['Check and tidy up', [
+          ['merge <job> ...', 'Join finished jobs with your project, tested in a copy first. Never pushes'],
           ['health', 'Is everything ready for a job?'],
           ['projects', 'Registered projects'],
           ['gut <test>', 'Run one test script, without AI'],
@@ -64,6 +65,11 @@ const languages = {
       took:seconds => `${seconds} s`, preview:'Nothing has run yet. Add --execute to run it.'},
     manage:{preview:(models, tasks, attempts, calls) => `Preview, nothing has started. Managers, tried in this order: ${models}. Limits: ${tasks} tasks, ${attempts} attempts, ${calls} manager calls.`,
       next:'Add --prepare to only plan, or --execute to plan and work.'},
+    merge:{preview:(count, into) => `Would join ${count === 1 ? 'this job' : `these ${count} jobs`} with ${into}:`, files:count => `${count} file${count === 1 ? '' : 's'}`, added:'with commits added by hand',
+      tests:names => `Tests that run first: ${names}`, execute:'Nothing was changed. To do it, add --execute.', done:into => `DONE: the work is on ${into} now.`,
+      passed:count => `${count} test${count === 1 ? '' : 's'} passed on the joined work.`, before:'The project had not changed since, so the tests of the job still count.', none:'These jobs have no tests.',
+      push:(root, into) => `Nothing was pushed. To do that: git -C "${root}" push origin ${into}`, clean:'To remove the working copies: node cli.mjs clean --execute',
+      conflict:(job, files) => `NOT MERGED: job ${job} conflicts with the other changes in ${files}. Your project is as it was.`, failed:reason => `NOT MERGED: ${reason}. Your project is as it was.`},
     pause:{paused:name => `${name} gets no more tasks.`, enabled:name => `${name} can get tasks.`, preview:'Nothing was changed. To do it, add --execute.'},
     see:`All commands: ${cli} help`,
     error:text => text
@@ -83,6 +89,7 @@ const languages = {
           ['history', 'Son işler ve kimlikleri'],
           ['quota, workers', 'Kalan haftalık limitler ve modellerin başarısı']]],
         ['Kontrol et, toparla', [
+          ['merge <iş> ...', "Biten işleri bir kopyada test edip projene alır. GitHub'a göndermez"],
           ['health', 'Yeni iş için her şey hazır mı?'],
           ['projects', 'Kayıtlı projeler'],
           ['gut <test>', 'Tek bir testi yapay zekâ kullanmadan çalıştırır'],
@@ -119,6 +126,11 @@ const languages = {
       took:seconds => `${seconds} sn`, preview:'Henüz çalışmadı. Çalıştırmak için --execute ekle.'},
     manage:{preview:(models, tasks, attempts, calls) => `Önizleme, henüz bir şey başlamadı. Sırayla denenecek yöneticiler: ${models}. Sınırlar: ${tasks} görev, ${attempts} deneme, ${calls} yönetici çağrısı.`,
       next:'Yalnızca planlamak için --prepare, planlayıp yapmak için --execute ekle.'},
+    merge:{preview:(count, into) => `${count} iş şu dala alınacak: ${into}`, files:count => `${count} dosya`, added:'sonradan elle eklenen commit var',
+      tests:names => `Önce çalışacak testler: ${names}`, execute:'Henüz bir şey değişmedi. Yapmak için --execute ekle.', done:into => `TAMAMLANDI: iş artık ${into} dalında.`,
+      passed:count => `Birleşmiş halde ${count} test geçti.`, before:'Proje o zamandan beri değişmemiş, işin kendi testleri geçerli.', none:'Bu işlerin testi yok.',
+      push:(root, into) => `GitHub'a gönderilmedi. Göndermek için: git -C "${root}" push origin ${into}`, clean:'Çalışma kopyalarını silmek için: node cli.mjs clean --execute',
+      conflict:(job, files) => `BİRLEŞTİRİLMEDİ: ${job} işi şu dosyalarda diğer değişikliklerle çakışıyor: ${files}. Projen olduğu gibi duruyor.`, failed:reason => `BİRLEŞTİRİLMEDİ: ${reason}. Projen olduğu gibi duruyor.`},
     pause:{paused:name => `${name} artık görev almıyor.`, enabled:name => `${name} görev alabilir.`, preview:'Hiçbir şey değişmedi. Yapmak için --execute ekle.'},
     see:`Bütün komutlar: ${cli} help`,
     error:text => {
@@ -148,6 +160,19 @@ const turkishErrors = [
   [/^Cannot acquire repository lock\. Another run is active \(process (\d+)\)\.$/, 'Şu anda başka bir iş çalışıyor (işlem $1). Bitmesini bekle.'],
   [/^Cannot acquire repository lock$/, 'Başka bir iş çalışıyor olabilir, local/lock kilidi alınamadı'],
   [/^The worktree of this queue was removed\. Start a new goal\.$/, 'Bu işin çalışma kopyası silinmiş. Yeni bir hedef ver.'],
+  [/^Name the jobs to merge$/, 'Birleştirilecek işlerin kimliğini yaz'],
+  [/^Name 1 to (\d) different jobs$/, '1 ile $1 arasında farklı iş yaz'],
+  [/^These jobs belong to different projects$/, 'Bu işler farklı projelere ait'],
+  [/^Check out the branch that should get the work first$/, 'Önce projede, işi alacak dala geç'],
+  [/^The project is in the middle of another merge\. Finish that one first\.$/, 'Projede yarım kalmış bir birleştirme var. Önce onu bitir.'],
+  [/^The project has staged changes\. Commit them first\.$/, "Projede commit'e hazırlanmış değişiklikler var. Önce onları commit'le."],
+  [/^The project has uncommitted edits in files of this work: (.*)$/, "Bu işin dosyalarında commit'lenmemiş değişikliklerin var: $1"],
+  [/^The project got new commits meanwhile\. Nothing was merged, run it again\.$/, "Bu arada projeye yeni commit geldi. Hiçbir şey birleştirilmedi, komutu yeniden çalıştır."],
+  [/^Job (\w+) is not finished$/, '$1 işi bitmemiş'],
+  [/^The branch of job (\w+) is gone$/, '$1 işinin dalı silinmiş'],
+  [/^Job (\w+) is already merged$/, '$1 işi zaten birleştirilmiş'],
+  [/^The branch of job (\w+) no longer has the reviewed commits$/, '$1 işinin dalında denetlenmiş commitler artık yok'],
+  [/^Tests fail on the joined work: (.*)$/, 'birleşmiş halde şu testler geçmiyor: $1'],
   [/^No branch or worktree is left for this queue$/, 'Bu işin silinecek dalı ya da çalışma kopyası kalmamış'],
   [/^Unknown project (.*)\. List them with: projects$/, '$1 adında kayıtlı proje yok. Projeleri görmek için: projects'],
   [/^Several projects are registered\. Choose one with --project NAME\.$/, 'Birden çok proje kayıtlı. --project AD ile birini seç.'],
@@ -277,6 +302,17 @@ function diagnoseText(report, t, shared) {
   return [...lines, '', `${words.next}: ${next}`].join('\n')
 }
 
+function mergeText(report, t) {
+  const words = t.merge
+  if (report.result === 'conflict') return words.conflict(shortId(report.job), report.conflicts.join(', '))
+  if (report.result === 'failed') return words.failed(t.error(report.reason))
+  const jobs = report.jobs.map(job => `  ${shortId(job.id)}  ${cut(job.goal ?? '', 90)}  (${[words.files(job.files), ...(job.added ? [words.added] : [])].join('; ')})`)
+  if (report.dryRun) return [words.preview(report.jobs.length, report.into), ...jobs, '', report.selectors.length ? words.tests(report.selectors.join(', ')) : words.none, words.execute].join('\n')
+  const count = report.tests.reduce((sum, test) => sum + test.passing, 0)
+  return [words.done(report.into), ...jobs, '', report.testedBefore ? words.before : count ? words.passed(count) : words.none,
+    words.push(report.root.replaceAll('\\', '/'), report.into), words.clean].join('\n')
+}
+
 function toolText(report, t) {
   if (report.dryRun) return `${t.tool[report.action]}: ${t.tool.preview}`
   const result = `${t.tool[report.action]} ${t.tool[report.result] ?? report.result} (${t.tool.took(Math.round(report.durationMs / 1000))})`
@@ -293,6 +329,7 @@ export function readableText(report, language = 'en') {
     case 'history': return historyText(report, t, shared)
     case 'projects': return projectsText(report, t)
     case 'diagnose': return diagnoseText(report, t, shared)
+    case 'merge': return mergeText(report, t)
     case 'gut': case 'import': case 'visual': return toolText(report, t)
     case 'manage': return report.manager?.models ? `${t.manage.preview(report.manager.models.join(', '), report.maxTasks, report.maxAttempts, report.manager.maxCalls)}\n${t.manage.next}` : null
     case 'pause-worker': case 'enable-worker':

@@ -2,6 +2,7 @@ import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSy
 import { join } from 'node:path'
 import { check } from './plan.mjs'
 import { secretText } from './context.mjs'
+import { allowedPath } from './goal-plan.mjs'
 import { validation } from './process.mjs'
 
 // Screenshots for the manager's review. The manager names the scenes when it plans, the project's
@@ -43,6 +44,12 @@ export function shotOptions(root, project) {
     } catch {}
   }
   return parts.join('\n')
+}
+
+// The script that reads those options, if a task may add one to it; otherwise null.
+export function debugScript(root, project) {
+  const path = project?.visualHelp
+  return path?.endsWith('.gd') && allowedPath(path, project) && lstatSync(join(root, ...path.split('/')), {throwIfNoEntry:false})?.isFile() ? path : null
 }
 
 function removeFrames(cwd) {

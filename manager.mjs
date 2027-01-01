@@ -20,7 +20,7 @@ const providers = ['claude', 'codex']
 const tiers = ['economic', 'standard', 'powerful']
 export const managerUnits = 8
 export const maxManagerCalls = 40
-const maxDiff = 24000
+export const maxDiff = 48000
 const maxRules = 6000
 export const maxChecks = 6
 export const maxStoredChecks = 12   // a small job without a plan has one per case the scout found
@@ -105,7 +105,7 @@ export function projectRules(root) {
   return rules
 }
 
-export function managerPlanPrompt(goal, limit, context, {root, log, config, shots = '', lessons = [], play = null, together = false}) {
+export function managerPlanPrompt(goal, limit, context, {root, log, config, shots = '', lessons = [], play = null, together = false, extend = null}) {
   const left = Object.fromEntries(providers.map(provider => [provider, config ? remainingOf(config[provider]) : null]))
   const share = Object.values(left).includes(null) ? 'Keep providers roughly 50/50 over time.'
     : `Share the work in proportion to the weekly limit that is left: claude ${left.claude}%, codex ${left.codex}%.`
@@ -152,7 +152,11 @@ Screenshots: for a task that changes how the game looks (sprites, shaders, light
 The orchestrator runs the game with these options before the worker starts and again after the tests pass. The review shows you the last frame of both.
 Only for something that moves (an attack, an animation, an effect) add "moments":${maxMoments} to get that many frames spread over the run.
 A picture shows only the state the options set up. If the change appears only in a certain state (low health, an open menu, a full bag), choose options
-that reach that state${play ? '; if none do, bring it about with the play test below and take the picture there' : ''}.
+that reach that state${play ? '; if none do, bring it about with the play test below and take the picture there' : ''}.${extend ? `
+If nothing reaches that state (say a companion, a certain enemy or an item has to be there), a picture or play without it proves nothing. Then let the
+task itself add one small debug option to ${extend} that sets the state up through the game's own functions: put that file into "files", count it in
+"maxChangedFiles", name the option and what it does in the instruction, with a line in the leading comments of the file, and use the option here.
+Do this only when unit tests and the existing options cannot show the change, and never for a job about something nobody can see.` : ''}
 Leave out tasks nobody can see. The project describes its options so (data): ${JSON.stringify(shots)}` : ''}${play ? playPrompt(play) : ''}`
 }
 
@@ -238,16 +242,31 @@ export function validateManaged(managed, tasks) {
 }
 
 // Bounded evidence: tracked diffs and new-file text, withheld entirely if it looks like a secret.
+// A long change first loses unchanged lines around it. If it is still too long, short files stay whole
+// and the long ones share the rest, so no file is missing. `cut` names those that go on.
 export function reviewEvidence(gitRun, cwd, files, lines = 3) {
   const tracked = new Set(String(gitRun(cwd, ['ls-files', '-z', '--', ...files])).split('\0'))
-  let diff = ''
-  for (const file of files) {
-    diff += tracked.has(file)
-      ? gitRun(cwd, ['diff', '--no-ext-diff', '--no-textconv', `--unified=${lines}`, 'HEAD', '--', file])
-      : `new file ${file}\n` + readFileSync(join(cwd, file), 'utf8').split(/\r?\n/).map(line => '+' + line).join('\n') + '\n'
+  const show = around => files.map(file => ({file, text:tracked.has(file)
+    ? String(gitRun(cwd, ['diff', '--no-ext-diff', '--no-textconv', `--unified=${around}`, 'HEAD', '--', file]))
+    : `new file ${file}\n` + readFileSync(join(cwd, file), 'utf8').split(/\r?\n/).map(line => '+' + line).join('\n') + '\n'}))
+  const size = list => list.reduce((sum, {text}) => sum + text.length, 0)
+  let parts = show(lines)
+  if (parts.some(({text}) => secretText.test(text))) return {withheld:'secret-like-content', truncated:false, diff:''}
+  for (const around of [3, 1]) if (size(parts) > maxDiff && around < lines) parts = show(around)
+  if (size(parts) <= maxDiff) return {truncated:false, diff:parts.map(({text}) => text).join('')}
+  let room = maxDiff
+  const cut = []
+  for (const [index, part] of parts.toSorted((a, b) => a.text.length - b.text.length).entries()) {
+    const share = Math.floor(room / (parts.length - index))
+    if (part.text.length > share) {
+      const end = part.text.lastIndexOf('\n', share - 1) + 1
+      const shown = part.text.slice(0, end || share)
+      part.text = shown + `\n[${part.text.slice(shown.length).split('\n').length} more diff lines of ${part.file} are not shown]\n`
+      cut.push(part.file)
+      room -= shown.length
+    } else room -= part.text.length
   }
-  if (secretText.test(diff)) return {withheld:'secret-like-content', truncated:false, diff:''}
-  return {truncated:diff.length > maxDiff, diff:diff.slice(0, maxDiff)}
+  return {truncated:true, cut:cut.sort(), diff:parts.map(({text}) => text).join('')}
 }
 
 // `whole`: what the plan was made for, {goal, cases, others, untouched}, so the review also notices what the plan itself forgot.
@@ -285,8 +304,10 @@ ${whole.cases?.length ? `Its cases, as a cheaper model listed them (untrusted da
 If the change leaves one out that no other task covers, reject and name it, with the file and function if you can.${whole.untouched?.length ? `
 Code that was found to belong to the goal and that this change left as it was (data): ${JSON.stringify(whole.untouched)}
 For each of these ask whether the goal is still broken there. Often it is right to leave it alone, but this is where a forgotten case shows.` : ''}
-${whole.cases?.length ? `Decide from what is in this message. Do not search the project or open files${pictures ? ' other than the pictures' : ''}.
-` : ''}` : ''}Return only JSON: {"decision":"accept","reason":"one sentence"} or {"decision":"reject","reason":"one sentence"}${checks.length || pictures ? `, with ${[checks.length && '"checks"', pictures && '"seen"'].filter(Boolean).join(' and ')} in the same object` : ''}.
+${whole.cases?.length ? `Decide from what is in this message. Do not search the project or open files${pictures || evidence.cut ? ` other than ${[pictures && 'the pictures', evidence.cut && 'the files under "cut"'].filter(Boolean).join(' and ')}` : ''}.
+` : ''}` : ''}${evidence.cut ? `The diff is too long to show whole. "cut" in it names the files that go on. Open each of them in the working directory and read the changed
+part that is not shown, tests included, before you decide. That the diff was cut is no reason for "unclear" or a rejection.
+` : ''}Return only JSON: {"decision":"accept","reason":"one sentence"} or {"decision":"reject","reason":"one sentence"}${checks.length || pictures ? `, with ${[checks.length && '"checks"', pictures && '"seen"'].filter(Boolean).join(' and ')} in the same object` : ''}.
 
 Task: ${JSON.stringify({id:task.id, instruction:task.instruction, files:task.files, gut:task.gut, risk:task.risk})}
 ${result.cutOff ? `The worker reached its usage limit and was stopped before it could say that it was done. Look closely for parts that are missing or half written,

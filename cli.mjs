@@ -6,9 +6,10 @@ import { check, readLimits, selection } from './plan.mjs'
 import { readProviderLimits, run, stopChildren, validation, watchChildren } from './process.mjs'
 import { acquireLock, recordOwner, releaseLock } from './lock.mjs'
 import { goalCommand } from './goal.mjs'
-import { gitCommand } from './worktree.mjs'
+import { gitBackground, gitCommand } from './worktree.mjs'
 import { health, quota, readConfig, diagnose } from './monitor.mjs'
 import { clean } from './clean.mjs'
+import { maxJobs, mergeJobs } from './merge.mjs'
 import { history } from './history.mjs'
 import { lessonsCommand } from './lessons.mjs'
 import { listCommand } from './worklist.mjs'
@@ -69,10 +70,11 @@ export async function main(argv, cwd, execute = run, env = process.env, adapters
     return diagnose(report, {worktree:place.worktree, branch:place.branch, ...(place.merged ? {merged:true} : {})})
   }
   const goal = ['goal','submit','resume','manage'].includes(action)
+  const merging = action === 'merge'
   const control = ['pause-worker','enable-worker'].includes(action)
   if (control) check(['claude','codex'].includes(arg) && Object.keys(values).every(k=>k==='execute'))
-  check(positionals.length <= (action === 'list' ? 3 : 2) && (goal || control || ['clean','lessons','list'].includes(action) || ['task','gut','visual','import'].includes(action)))
-  if (['clean','lessons','list'].includes(action)) check(Object.keys(values).every(key => ['execute','project'].includes(key)))
+  check(positionals.length <= (merging ? maxJobs + 1 : action === 'list' ? 3 : 2) && (goal || control || ['clean','lessons','list','merge'].includes(action) || ['task','gut','visual','import'].includes(action)))
+  if (['clean','lessons','list','merge'].includes(action)) check(Object.keys(values).every(key => ['execute','project'].includes(key)))
   const aiPreview = action === 'task'
   check(goal || (!values.prepare && values['approve-task'] === undefined &&
     values['max-tasks'] === undefined && values['max-attempts'] === undefined &&
@@ -104,6 +106,16 @@ export async function main(argv, cwd, execute = run, env = process.env, adapters
     }
     if (action === 'clean') return clean({local, id:arg, execute:values.execute === true, gitRun,
       projects:registry && !values.project ? registry.projects : [project]})
+    if (merging) {
+      const reports = []
+      for (const name of positionals.slice(1)) reports.push(await goalCommand({action:'resume', arg:findQueue(local, name, false), values:{}, project, findProject, local, execute, env}))
+      check(reports.length, 'Name the jobs to merge')
+      const own = reports[0].project ? findProject(reports[0].project) : project
+      check(values.project === undefined || own.name === project.name, 'These jobs belong to different projects')
+      const run = values.execute === true
+      return await mergeJobs({reports, project:own, local, gitRun, gitLater:adapters.gitRun ? async (...args) => gitRun(...args) : gitBackground,
+        execute, tools:run ? toolsFor(readConfig(local), own, env, local) : null, run, progress:adapters.progress ?? (event => console.error(JSON.stringify(event)))})
+    }
     if (action === 'lessons') return lessonsCommand({local, project:project.name, arg, execute:values.execute === true})
     if (action === 'list') {
       const {progress, notify:show = notify, freeMemory, ...rest} = adapters

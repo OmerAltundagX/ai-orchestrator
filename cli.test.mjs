@@ -19,14 +19,15 @@ import { addLesson, lessonsFor } from './lessons.mjs'
 import { listNotice, listText } from './summary.mjs'
 import { noticeCommand } from './notify.mjs'
 import { fitPlays, optionScenes, playHelp, playThrough, readPlay } from './play.mjs'
-import { readManagerPlan, readReview } from './manager.mjs'
+import { managerPlanPrompt, managerReviewPrompt, maxDiff, readManagerPlan, readReview, reviewEvidence } from './manager.mjs'
+import { mergeTitle } from './merge.mjs'
 import { codeAt, quickPlan, readScout, scoutModels, untouched, validScout } from './scout.mjs'
 import { scanGodotOutput, stopChildren, validation, watchChildren, run, worker, codexLimits, readCodexLimits, claudeLimits, readClaudeLimits } from './process.mjs'
 import { gitBackground, gitCommand, createWorktree, setAside } from './worktree.mjs'
 import { independent } from './ahead.mjs'
 import { prepareWorktree } from './prepare.mjs'
 import { turns } from './turns.mjs'
-import { readShots, shotOptions, takeShots } from './visual.mjs'
+import { debugScript, readShots, shotOptions, takeShots } from './visual.mjs'
 import { findQueue } from './queues.mjs'
 import { commands, errorText, optionNames, readableKeys, readableText } from './readable.mjs'
 import { acquireLock, lockState, recordOwner, releaseLock } from './lock.mjs'
@@ -3097,7 +3098,7 @@ test('summary, diagnose and history know when a job is merged or its copy is gon
   const done = await call([...managerGoal,'--execute'],team({plan:{tasks:[doc]}}))
   const id = done.id.slice(0,8), text = async ()=>(await call(['summary',id])).text
   const job = async ()=>(await call(['history'])).jobs[0]
-  assert.match(await text(),/^SUCCESS[^]*Next: Review the branch, then merge it yourself\.$/)
+  assert.match(await text(),/^SUCCESS[^]*Next: Review the branch\. To join it with your project, tested first: node cli\.mjs merge \w{8} --execute$/)
   assert.ok((await text()).includes(`\n${managerGoal[1]}\n`))
   assert.deepEqual([(await job()).goal,(await job()).state,(await job()).merged],[managerGoal[1],'success',false])
   assert.ok(Date.now()-Date.parse((await job()).created) < 600000)
@@ -3134,6 +3135,180 @@ test('help, mistyped commands and options lead to the right command',async t=>{
   // Every known command gets past the name check.
   for (const name of commands.filter(name=>name !== 'help')) assert.doesNotMatch(await message([name]) ?? '',/Unknown command/)
   assert.equal(new Set(optionNames).size,optionNames.length)
+})
+
+// ---- Merging -------------------------------------------------------------------------------
+async function finished(t) {
+  const f = managedFixture(t)
+  const free = {...regression,dependsOn:[]}
+  const make = async task => {
+    const result = await f.call([...managerGoal,'--execute'],team({plan:{tasks:[task],approvals:{[task.id]:'ok'}}}))
+    assert.equal(result.result,'success',JSON.stringify(result.stop))
+    return result
+  }
+  const ran = []
+  // Import and GUT as in a job, and what each was started for.
+  const tools = (gut = passing, also = ()=>{}) => async (dir,command,_,prompt,detail)=>{
+    assert.equal(prompt,undefined)
+    const importing = command[1].includes('--import')
+    ran.push({dir,what:importing ? 'import' : command[1].find(arg=>arg.startsWith('-gselect='))})
+    Object.assign(detail,{exitCode:0,stdout:importing ? '' : gut,...(importing ? {godotImportScan:{complete:true,errors:[]}} : {})})
+    also()
+    if (!importing && gut !== passing) { detail.exitCode = 1; return 'failed' }
+    return 'success'
+  }
+  const head = ()=>f.git(['rev-parse','HEAD']).trim()
+  const copies = ()=>f.git(['worktree','list','--porcelain']).includes('merge-')
+  return {...f,docs:()=>make(doc),tests:()=>make(free),tools,ran,head,copies}
+}
+
+test('a job on top of the same commit is merged without testing it again, and nothing else is touched',async t=>{
+  const f = await finished(t), job = await f.docs()
+  writeFileSync(join(f.cwd,'tests/test_time.gd'),'# my own edit\n')
+  const preview = await f.call(['merge',job.id.slice(0,8)])
+  assert.deepEqual([preview.result,preview.dryRun,preview.into,preview.files],['preview',true,'main',['README.md']])
+  assert.equal(f.head(),f.base)
+  const done = await f.call(['merge',job.id,'--execute'])
+  assert.deepEqual([done.result,done.testedBefore,done.head],['success',true,f.head()])
+  assert.equal(readFileSync(join(f.cwd,'README.md'),'utf8').trim(),'corrected')
+  assert.equal(readFileSync(join(f.cwd,'tests/test_time.gd'),'utf8'),'# my own edit\n')
+  assert.equal(f.git(['log','-1','--format=%an %P %s']).trim(),`Mock ${f.base} ${job.head} Merge: Correct project documentation and improve test coverage`)
+  assert.equal(f.copies(),false)
+  assert.equal(f.git(['branch','--list',job.branch]).trim() !== '',true)
+  await assert.rejects(f.call(['merge',job.id]),/already merged/)
+  for (const report of [preview,done]) for (const language of ['en','tr'])
+    assert.ok(!/undefined|null|NaN|\[object/.test(readableText(report,language)))
+  assert.match(readableText(done),/DONE: the work is on main now[^]*Nothing was pushed/)
+  assert.equal((await f.call(['clean'])).items[0].result,'would-remove')
+})
+
+test('several jobs are joined and tested together in a copy, also after the project went on',async t=>{
+  const f = await finished(t), docs = await f.docs(), tests = await f.tests()
+  writeFileSync(join(f.cwd,'other.txt'),'x\n'); f.git(['add','other.txt']); f.git(['commit','-qm','Other work'])
+  const done = await f.call(['merge',docs.id,tests.id,'--execute'],f.tools())
+  assert.equal(done.result,'success')
+  assert.deepEqual(f.ran.map(({what})=>what),['import','-gselect=test_time'])
+  assert.ok(f.ran.every(({dir})=>dir !== f.cwd && dir.includes('merge-default')))
+  assert.deepEqual(done.tests.map(({selector,result})=>[selector,result]),[['test_time','success']])
+  assert.match(readFileSync(join(f.cwd,'tests/test_time.gd'),'utf8'),/assert regression/)
+  assert.equal(readFileSync(join(f.cwd,'README.md'),'utf8').trim(),'corrected')
+  assert.ok(existsSync(join(f.cwd,'other.txt')) && !f.copies())
+  assert.match(readableText(done),/1 test passed on the joined work/)
+})
+
+test('a commit added to a job by hand is merged too, after the tests ran again',async t=>{
+  const f = await finished(t), job = await f.tests()
+  writeFileSync(join(job.worktree,'tests/test_more.gd'),'# more\n')
+  f.git(['add','.'],job.worktree); f.git(['commit','-qm','By hand'],job.worktree)
+  const done = await f.call(['merge',job.id,'--execute'],f.tools())
+  assert.deepEqual([done.result,done.jobs[0].added],['success',true])
+  assert.deepEqual(f.ran.map(({what})=>what).sort(),['-gselect=test_more','-gselect=test_time','import'])
+  f.git(['reset','-q','--hard',f.base]); f.git(['reset','-q','--hard',f.base],job.worktree)
+  f.git(['commit','-q','--allow-empty','-m','Replaced'],job.worktree)
+  await assert.rejects(f.call(['merge',job.id]),/no longer has the reviewed commits/)
+})
+
+test('failing tests and conflicts leave the project as it was',async t=>{
+  const f = await finished(t), docs = await f.docs(), tests = await f.tests()
+  const failed = await f.call(['merge',docs.id,tests.id,'--execute'],f.tools(failing))
+  assert.deepEqual([failed.result,failed.reason],['failed','Tests fail on the joined work: test_time'])
+  assert.equal(f.head(),f.base)
+  writeFileSync(join(f.cwd,'README.md'),'another text\n'); f.git(['commit','-qam','Same line'])
+  const head = f.head(), conflict = await f.call(['merge',docs.id,'--execute'])
+  assert.deepEqual([conflict.result,conflict.job,conflict.conflicts],['conflict',docs.id,['README.md']])
+  assert.equal(f.head(),head)
+  assert.equal(f.git(['status','--porcelain']),'')
+  assert.equal(f.copies(),false)
+  for (const report of [failed,conflict]) for (const language of ['en','tr'])
+    assert.match(readableText(report,language),language === 'en' ? /^NOT MERGED/ : /^BİRLEŞTİRİLMEDİ/)
+})
+
+test('a merge waits for a clean start and notices work that came meanwhile',async t=>{
+  const f = await finished(t), docs = await f.docs(), tests = await f.tests()
+  const prepared = await f.call([...managerGoal,'--prepare'],team({plan:{tasks:[doc]}}))
+  await assert.rejects(f.call(['merge',prepared.id]),/is not finished/)
+  await assert.rejects(f.call(['merge',docs.id,docs.id]),/different jobs/)
+  await assert.rejects(f.call(['merge']),/Name the jobs/)
+  await assert.rejects(f.call(['merge','last']),/"last" is not accepted/)
+  writeFileSync(join(f.cwd,'README.md'),'mine\n')
+  await assert.rejects(f.call(['merge',docs.id]),/uncommitted edits in files of this work: README\.md/)
+  f.git(['add','README.md'])
+  await assert.rejects(f.call(['merge',tests.id]),/staged changes/)
+  f.git(['reset','-q','--hard'])
+  f.git(['checkout','-q','--detach'])
+  await assert.rejects(f.call(['merge',tests.id]),/Check out the branch/)
+  f.git(['checkout','-q','main'])
+  let once = false
+  const meanwhile = ()=>{ if (!once) { once = true; f.git(['commit','-q','--allow-empty','-m','Meanwhile']) } }
+  await assert.rejects(f.call(['merge',docs.id,tests.id,'--execute'],f.tools(passing,meanwhile)),/new commits meanwhile/)
+  assert.equal(f.git(['log','-1','--format=%s']).trim(),'Meanwhile')
+  assert.equal(f.copies(),false)
+})
+
+test('the title of a merge is the first sentence of the goal',()=>{
+  assert.equal(mergeTitle('Add a door. It opens at night.','x'),'Merge: Add a door')
+  assert.equal(mergeTitle('Change v1.2 of data/a.json to 3','x'),'Merge: Change v1.2 of data/a.json to 3')
+  assert.equal(mergeTitle(null,'job 1234'),'Merge: job 1234')
+  const long = mergeTitle('word '.repeat(40),'x')
+  assert.ok(long.length <= 79 && long.endsWith('word'))
+})
+
+// ---- What the review gets to see -----------------------------------------------------------
+test('a long change reaches the review with every file in it',t=>{
+  const f = fixture(t), write = (path,text)=>writeFileSync(join(f.cwd,path),text)
+  const lines = (count,word)=>Array.from({length:count},(_,n)=>`${word} ${n} ${'x'.repeat(40)}`).join('\n') + '\n'
+  write('tests/a.gd',lines(900,'old')); f.git(['add','.']); f.git(['commit','-qm','Long file'])
+  const some = lines(900,'old').split('\n').map((line,n)=>n % 30 ? line : 'new ' + n).join('\n')
+  write('tests/a.gd',some); write('README.md','short\n')
+  const look = lines=>reviewEvidence(f.gitRun,f.cwd,['README.md','tests/a.gd','tests/z.gd'].filter(path=>existsSync(join(f.cwd,path))),lines)
+  // Too long with many unchanged lines around each edit, short enough with fewer.
+  const less = look(12)
+  assert.equal(less.truncated,false)
+  assert.ok(less.diff.includes('+new 870') && less.diff.includes('+short') && less.diff.length <= maxDiff)
+  write('tests/a.gd',lines(2000,'rewritten')); write('tests/z.gd',lines(2000,'test'))
+  const cut = look(12)
+  assert.deepEqual([cut.truncated,cut.cut],[true,['tests/a.gd','tests/z.gd']])
+  assert.ok(cut.diff.includes('+short') && cut.diff.includes('new file tests/z.gd\n+test 0 ') && /\[\d+ more diff lines of tests\/z\.gd are not shown\]/.test(cut.diff))
+  assert.ok(cut.diff.length < maxDiff + 300)
+  const whole = {goal:'x',cases:['y']}, prompt = evidence=>managerReviewPrompt(doc,{tests:[]},evidence,undefined,[],[],[],null,whole)
+  assert.match(prompt(cut),/open files other than the files under "cut"[^]*Open each of them/)
+  assert.ok(!prompt(less).includes('"cut"'))
+  write('tests/z.gd',lines(2000,'test') + 'api_key = "sk-abcdefghijklmnopqrstuvwxyz0123456789"\n')
+  assert.equal(look(12).withheld,'secret-like-content')
+})
+
+test('a manager without tools gets them back when the change was cut',async t=>{
+  const f = managedFixture(t)
+  writeFileSync(join(f.local,'config.json'),JSON.stringify({...managed,codex:{...managed.codex,manager:undefined,scout:'luna'},claude:{...managed.claude,manager:{primary:'sol'}}}))
+  const asked = []
+  const rest = team({plan:{tasks:[doc]}})
+  const found = {cases:[{case:'The text',places:['README.md:1-1'],note:'Here'}]}
+  for (const size of [10,90000]) await f.call([...managerGoal,'--execute'],async (dir,command,seconds,prompt,detail)=>{
+    if (isScout(prompt)) { Object.assign(detail,{exitCode:0,stdout:JSON.stringify(found)}); return 'success' }
+    if (isManager(prompt)) {
+      const review = prompt.includes('reviewing one worker change')
+      if (review) asked.push(command[1][command[1].indexOf('--tools')+1])
+      Object.assign(detail,{exitCode:0,stdout:JSON.stringify(review ? accept : {tasks:[doc]})})
+      return 'success'
+    }
+    const result = await rest(dir,command,seconds,prompt,detail)
+    if (prompt) writeFileSync(join(dir,'README.md'),('word '.repeat(12)+'\n').repeat(size / 10))
+    return result
+  })
+  assert.deepEqual(asked,['','Read,Glob,Grep'])
+})
+
+test('the planner may have a debug option added only where a task may edit the script',t=>{
+  const f = fixture(t), project = {visualHelp:'scripts/look.gd',editableDirs:['scripts','tests']}
+  assert.equal(debugScript(f.cwd,project),null)
+  mkdirSync(join(f.cwd,'scripts')); writeFileSync(join(f.cwd,'scripts/look.gd'),'## --hour=\n')
+  assert.equal(debugScript(f.cwd,project),'scripts/look.gd')
+  assert.equal(debugScript(f.cwd,{...project,editableDirs:['tests']}),null)
+  assert.equal(debugScript(f.cwd,{visualHelp:'tools/look.sh'}),null)
+  assert.equal(debugScript(f.cwd,{visualHelp:null}),null)
+  const prompt = extend=>managerPlanPrompt('x',2,{files:[]},{root:f.cwd,log:join(f.local,'history.jsonl'),config:managed,shots:'--hour=',extend})
+  assert.match(prompt('scripts/look.gd'),/one small debug option to scripts\/look\.gd/)
+  assert.ok(!prompt(null).includes('debug option'))
 })
 
 test('reports have a readable text in both languages',async t=>{
